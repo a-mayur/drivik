@@ -1,0 +1,31 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>Drivik</Name>
+  <Repository>ghcr.io/a-mayur/drivik:latest</Repository>
+  <Registry>https://github.com/a-mayur/drivik/pkgs/container/drivik</Registry>
+  <Network>bridge</Network>
+  <MyIP/>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/a-mayur/drivik/issues</Support>
+  <Project>https://github.com/a-mayur/drivik</Project>
+  <Overview>Drivik is a private, self-hosted file drive. Upload, organise and download files from the browser. Files are encrypted at rest, every action is written to an audit log, and the admin portal controls who can sign in and what they can do. Drivik makes no outbound connections.&#xD;
+&#xD;
+Needs PostgreSQL 15 or newer. Install the Drivik-Postgres template first, or point the Database URL at your own server.&#xD;
+&#xD;
+On first start, open the container log and copy the setup code to create the admin account. Back up /config/master.key: without it, files cannot be decrypted.</Overview>
+  <Category>Cloud: Productivity: Tools:Utilities</Category>
+  <WebUI>https://[IP]:[PORT:8443]/</WebUI>
+  <TemplateURL>https://raw.githubusercontent.com/a-mayur/drivik/main/unraid/drivik.xml</TemplateURL>
+  <Icon>https://raw.githubusercontent.com/a-mayur/drivik/main/unraid/drivik.png</Icon>
+  <ExtraParams>--user 99:100</ExtraParams>
+  <PostArgs/>
+  <CPUset/>
+  <Requires>PostgreSQL 15 or newer (the Drivik-Postgres template or your own server).</Requires>
+  <Config Name="HTTPS port" Target="8443" Default="8443" Mode="tcp" Description="Port for the web interface. Drivik serves HTTPS only." Type="Port" Display="always" Required="true" Mask="false">8443</Config>
+  <Config Name="Files" Target="/data" Default="/mnt/user/drive" Mode="rw" Description="Encrypted file storage. Put it on a share with enough space." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/drive</Config>
+  <Config Name="Config" Target="/config" Default="/mnt/user/appdata/drivik" Mode="rw" Description="master.key and TLS certificates. Back this up." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/drivik</Config>
+  <Config Name="Database URL" Target="DRIVIK_DATABASE_URL" Default="" Mode="" Description="postgres://drivik:PASSWORD@SERVER_IP:5432/drivik . Use the password you set in Drivik-Postgres, or your own server's details." Type="Variable" Display="always" Required="true" Mask="true">postgres://drivik:PASSWORD@SERVER_IP:5432/drivik</Config>
+  <Config Name="Certificate names" Target="DRIVIK_TLS_NAMES" Default="" Mode="" Description="Extra host names and IP addresses for the self-signed certificate, comma separated. Example: tower.local,192.168.1.10" Type="Variable" Display="always" Required="false" Mask="false"/>
+  <Config Name="Certificate file" Target="DRIVIK_TLS_CERT" Default="" Mode="" Description="Your own certificate (PEM), as a path inside the container, for example /config/tls/fullchain.pem. Leave empty for a self-signed certificate." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="Certificate key" Target="DRIVIK_TLS_KEY" Default="" Mode="" Description="Private key (PEM) for the certificate above, for example /config/tls/privkey.pem." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+</Container>

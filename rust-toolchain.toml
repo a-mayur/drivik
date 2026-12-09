@@ -1,0 +1,4 @@
+# Keep in step with the rust image tag in the Dockerfile.
+[toolchain]
+channel = "1.97.0"
+components = ["clippy", "rustfmt"]

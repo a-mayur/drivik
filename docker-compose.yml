@@ -1,0 +1,48 @@
+name: drivik
+
+services:
+  drivik:
+    image: ghcr.io/a-mayur/drivik:${DRIVIK_VERSION:-latest}
+    container_name: drivik
+    restart: unless-stopped
+    user: "${DRIVIK_UID:-1000}:${DRIVIK_GID:-1000}"
+    ports:
+      - "${DRIVIK_PORT:-8443}:8443"
+    environment:
+      DRIVIK_DATABASE_URL: ${DRIVIK_DATABASE_URL:?set DRIVIK_DATABASE_URL in .env}
+      DRIVIK_TLS_NAMES: ${DRIVIK_TLS_NAMES:-}
+      DRIVIK_TLS_CERT: ${DRIVIK_TLS_CERT:-}
+      DRIVIK_TLS_KEY: ${DRIVIK_TLS_KEY:-}
+    volumes:
+      - ${DRIVIK_FILES_PATH:-./drivik-data/files}:/data
+      - ${DRIVIK_CONFIG_PATH:-./drivik-data/config}:/config
+    networks:
+      - default
+      - db
+    depends_on:
+      db:
+        condition: service_healthy
+        required: false
+
+  db:
+    image: postgres:17-alpine
+    container_name: drivik-postgres
+    profiles: ["db"]
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: drivik
+      POSTGRES_DB: drivik
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+    volumes:
+      - ${DRIVIK_POSTGRES_PATH:-./drivik-data/postgres}:/var/lib/postgresql/data
+    networks:
+      - db
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U drivik -d drivik"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+networks:
+  db:
+    internal: true

@@ -1,0 +1,205 @@
+mod admin;
+mod app;
+mod audit;
+mod auth;
+mod config;
+mod crypto;
+mod db;
+mod error;
+mod items;
+mod jobs;
+mod setup;
+mod storage;
+mod tls;
+mod uploads;
+mod web;
+
+use std::collections::{HashMap, HashSet};
+use std::io::IsTerminal;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use axum::Router;
+use axum::extract::DefaultBodyLimit;
+use axum::middleware::{from_fn, from_fn_with_state};
+use axum::routing::{delete, get, patch, post};
+
+use app::{App, AppState, Settings};
+use config::Config;
+use crypto::MasterKey;
+use storage::Storage;
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .with_target(false)
+        .with_ansi(std::io::stdout().is_terminal())
+        .init();
+    if std::env::args().nth(1).as_deref() == Some("healthcheck") {
+        std::process::exit(healthcheck().await);
+    }
+    if let Err(message) = run().await {
+        tracing::error!("startup failed: {message}");
+        std::process::exit(1);
+    }
+}
+
+async fn healthcheck() -> i32 {
+    let bind = std::env::var("DRIVIK_BIND").unwrap_or_else(|_| "0.0.0.0:8443".into());
+    let port = bind.rsplit(':').next().unwrap_or("8443");
+    match tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::net::TcpStream::connect(format!("127.0.0.1:{port}")),
+    )
+    .await
+    {
+        Ok(Ok(_)) => 0,
+        _ => 1,
+    }
+}
+
+async fn run() -> Result<(), String> {
+    rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .map_err(|_| "cannot install the TLS crypto provider".to_string())?;
+    let config = Config::from_env()?;
+    std::fs::create_dir_all(&config.config_dir)
+        .map_err(|e| format!("cannot create {}: {e}", config.config_dir.display()))?;
+    let storage = Storage::prepare(&config.data_dir)?;
+    let master = MasterKey::load_or_create(&config.config_dir.join("master.key"))?;
+    let db = db::connect(&config.database_url).await?;
+    db::check_master_key(&db, &master, &storage).await?;
+    let settings: Settings = sqlx::query_as(
+        "SELECT trash_days, audit_days, session_idle_hours FROM settings WHERE id = 1",
+    )
+    .fetch_one(&db)
+    .await
+    .map_err(|e| format!("cannot read settings: {e}"))?;
+    let tls = tls::load(&config).await?;
+    if tls.self_signed {
+        tracing::info!(
+            "using the self-signed certificate in {}",
+            tls::self_signed_cert_path(&config).display()
+        );
+    }
+
+    let setup_code = if setup::admin_exists(&db)
+        .await
+        .map_err(|e| format!("cannot read users: {e}"))?
+    {
+        None
+    } else {
+        let code = setup::new_setup_code();
+        tracing::warn!(
+            "no admin yet. Open https://<this server>:{}/ and enter this setup code: {code}",
+            config.bind.port()
+        );
+        Some(code)
+    };
+    let dummy_hash = auth::hash_password(crypto::random_token())
+        .await
+        .map_err(|e| e.message)?;
+
+    let bind = config.bind;
+    drop(config);
+    let app: AppState = Arc::new(App {
+        db,
+        master,
+        storage,
+        settings: RwLock::new(settings),
+        setup_code: Mutex::new(setup_code),
+        tls_self_signed: tls.self_signed,
+        dummy_hash,
+        login_attempts: Mutex::new(HashMap::new()),
+        busy_uploads: Mutex::new(HashSet::new()),
+    });
+    tokio::spawn(jobs::run(app.clone()));
+
+    let handle = axum_server::Handle::new();
+    tokio::spawn(shutdown_on_signal(handle.clone()));
+    tracing::info!(
+        "Drivik {} listening on https://{bind}",
+        env!("CARGO_PKG_VERSION")
+    );
+    axum_server::bind_rustls(bind, tls.config)
+        .handle(handle)
+        .serve(router(app).into_make_service_with_connect_info::<SocketAddr>())
+        .await
+        .map_err(|e| format!("server error: {e}"))
+}
+
+fn router(app: AppState) -> Router {
+    let admin = Router::new()
+        .route("/overview", get(admin::overview))
+        .route("/users", get(admin::list_users).post(admin::create_user))
+        .route("/users/{id}", patch(admin::update_user))
+        .route("/users/{id}/password", post(admin::reset_password))
+        .route("/users/{id}/sessions", get(admin::user_sessions))
+        .route("/users/{id}/sessions/revoke", post(admin::revoke_sessions))
+        .route(
+            "/settings",
+            get(admin::get_settings).put(admin::put_settings),
+        )
+        .route("/audit", get(admin::audit_list))
+        .route("/audit.csv", get(admin::audit_csv))
+        .route_layer(from_fn(auth::require_admin));
+
+    let user = Router::new()
+        .route("/me", get(auth::me))
+        .route("/me/sessions", get(auth::my_sessions))
+        .route("/me/sessions/{id}", delete(auth::revoke_my_session))
+        .route("/auth/logout", post(auth::logout))
+        .route("/auth/password", post(auth::change_password))
+        .route("/folders", post(items::create_folder))
+        .route("/folders/{id}/children", get(items::list))
+        .route(
+            "/items/{id}",
+            get(items::item_details).delete(items::delete_forever),
+        )
+        .route("/items/{id}/content", get(items::download))
+        .route("/items/{id}/rename", post(items::rename))
+        .route("/items/{id}/move", post(items::move_item))
+        .route("/items/{id}/trash", post(items::trash))
+        .route("/items/{id}/restore", post(items::restore))
+        .route("/trash", get(items::list_trash))
+        .route("/trash/empty", post(items::empty_trash))
+        .route("/search", get(items::search))
+        .route("/uploads", post(uploads::create))
+        .route(
+            "/uploads/{id}",
+            get(uploads::status)
+                .put(uploads::append)
+                .delete(uploads::cancel)
+                .layer(DefaultBodyLimit::disable()),
+        )
+        .route("/uploads/{id}/complete", post(uploads::complete))
+        .nest("/admin", admin)
+        .route_layer(from_fn_with_state(app.clone(), auth::require_user));
+
+    let api = Router::new()
+        .route("/setup", get(setup::status).post(setup::create_admin))
+        .route("/auth/login", post(auth::login))
+        .merge(user)
+        .layer(from_fn(auth::csrf));
+
+    Router::new()
+        .nest("/api/v1", api)
+        .route("/healthz", get(|| async { "ok" }))
+        .fallback(web::static_file)
+        .layer(DefaultBodyLimit::max(64 * 1024))
+        .layer(from_fn(web::security_headers))
+        .with_state(app)
+}
+
+async fn shutdown_on_signal(handle: axum_server::Handle) {
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .expect("cannot install SIGTERM handler");
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = term.recv() => {}
+    }
+    tracing::info!("shutting down");
+    handle.graceful_shutdown(Some(Duration::from_secs(10)));
+}

@@ -1,0 +1,1814 @@
+import { LitElement, html, nothing, svg, type TemplateResult } from 'lit';
+import { Directive, directive, type ElementPart } from 'lit/directive.js';
+
+type Role = 'admin' | 'user' | 'readonly';
+
+interface User {
+  id: string;
+  username: string;
+  display_name: string;
+  role: Role;
+  disabled: boolean;
+  must_change_password: boolean;
+}
+
+interface Item {
+  id: string;
+  owner_id: string;
+  owner_name: string;
+  parent_id: string | null;
+  kind: 'folder' | 'file';
+  name: string;
+  size: number;
+  created_at: string;
+  updated_at: string;
+  trashed_at: string | null;
+  parent_name?: string | null;
+}
+
+interface Listing {
+  owner: { id: string; display_name: string };
+  folder: Item | null;
+  path: { id: string; name: string }[];
+  items: Item[];
+  can_write: boolean;
+}
+
+interface SessionInfo {
+  id: string;
+  created_at: string;
+  last_seen: string;
+  ip: string | null;
+  user_agent: string | null;
+  current: boolean;
+}
+
+interface UserRow extends User {
+  locked_until: string | null;
+  last_active: string | null;
+  created_at: string;
+  used_bytes: number;
+  files: number;
+}
+
+interface Overview {
+  used_bytes: number;
+  free_bytes: number;
+  total_bytes: number;
+  files: number;
+  folders: number;
+  users_active: number;
+  users_disabled: number;
+  uploads_in_progress: number;
+  tls_self_signed: boolean;
+  version: string;
+}
+
+interface Settings {
+  trash_days: number;
+  audit_days: number;
+  session_idle_hours: number;
+}
+
+interface AuditRow {
+  id: number;
+  at: string;
+  actor: string;
+  ip: string | null;
+  user_agent: string | null;
+  action: string;
+  target: string;
+  result: string;
+  details: unknown;
+}
+
+interface UploadState {
+  id: string;
+  size: number;
+  received: number;
+  chunk_size: number;
+}
+
+type Conflict = 'fail' | 'rename' | 'replace';
+
+interface Upload {
+  key: number;
+  file: File;
+  name: string;
+  parentId: string | null;
+  ownerId: string;
+  conflict: Conflict;
+  id: string | null;
+  sent: number;
+  status: 'waiting' | 'uploading' | 'done' | 'failed' | 'cancelled';
+  error: string;
+  abort: AbortController | null;
+}
+
+interface Snack {
+  key: number;
+  text: string;
+  error: boolean;
+  action?: { label: string; run: () => void };
+}
+
+interface AuditFilter {
+  actor: string;
+  action: string;
+  result: string;
+  from: string;
+  to: string;
+}
+
+class ApiError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: string,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+async function api<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const headers: Record<string, string> = { 'X-Drivik': '1' };
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  const res = await fetch('/api/v1' + path, {
+    method,
+    headers,
+    credentials: 'same-origin',
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const text = await res.text();
+  const data = text ? JSON.parse(text) : undefined;
+  if (!res.ok) {
+    throw new ApiError(res.status, data?.code ?? 'ERROR', data?.message ?? `Request failed (${res.status}).`);
+  }
+  return data as T;
+}
+
+const PIECE = 8 * 1024 * 1024;
+
+const P: Record<string, string> = {
+  folder: 'M10 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z',
+  doc: 'M14 2H6c-1.1 0-2 .9-2 2v16c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V8l-6-6zm2 16H8v-2h8v2zm0-4H8v-2h8v2zm-3-5V3.5L18.5 9H13z',
+  image: 'M21 19V5c0-1.1-.9-2-2-2H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2zM8.5 13.5l2.5 3.01L14.5 12l4.5 6H5l3.5-4.5z',
+  video: 'M18 4l2 4h-3l-2-4h-2l2 4h-3l-2-4H8l2 4H7L5 4H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V4h-4z',
+  audio: 'M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z',
+  archive: 'M20 6h-8l-2-2H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2zm-2 6h-2v2h2v2h-2v2h-2v-2h2v-2h-2v-2h2v-2h-2V8h2v2h2v2z',
+  code: 'M9.4 16.6L4.8 12l4.6-4.6L8 6l-6 6 6 6 1.4-1.4zm5.2 0l4.6-4.6-4.6-4.6L16 6l6 6-6 6-1.4-1.4z',
+  home: 'M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8z',
+  trash: 'M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z',
+  add: 'M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z',
+  search: 'M15.5 14h-.79l-.28-.27C15.41 12.59 16 11.11 16 9.5 16 5.91 13.09 3 9.5 3S3 5.91 3 9.5 5.91 16 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z',
+  more: 'M12 8c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zm0 2c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm0 6c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z',
+  grid: 'M3 3v8h8V3H3zm6 6H5V5h4v4zm-6 4v8h8v-8H3zm6 6H5v-4h4v4zm4-16v8h8V3h-8zm6 6h-4V5h4v4zm-6 4v8h8v-8h-8zm6 6h-4v-4h4v4z',
+  list: 'M3 13h2v-2H3v2zm0 4h2v-2H3v2zm0-8h2V7H3v2zm4 4h14v-2H7v2zm0 4h14v-2H7v2zM7 7v2h14V7H7z',
+  info: 'M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 15h-2v-6h2v6zm0-8h-2V7h2v2z',
+  close: 'M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z',
+  check: 'M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z',
+  upload: 'M9 16h6v-6h4l-7-7-7 7h4zm-4 2h14v2H5z',
+  download: 'M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z',
+  lock: 'M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2z',
+  shield: 'M12 1L3 5v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V5l-9-4z',
+  dark: 'M12 3c-4.97 0-9 4.03-9 9s4.03 9 9 9 9-4.03 9-9c0-.46-.04-.92-.1-1.36-.98 1.37-2.58 2.26-4.4 2.26-2.98 0-5.4-2.42-5.4-5.4 0-1.81.89-3.42 2.26-4.4-.44-.06-.9-.1-1.36-.1z',
+  personadd: 'M15 12c2.21 0 4-1.79 4-4s-1.79-4-4-4-4 1.79-4 4 1.79 4 4 4zm-9-2V7H4v3H1v2h3v3h2v-3h3v-2H6zm9 4c-2.67 0-8 1.34-8 4v2h16v-2c0-2.66-5.33-4-8-4z',
+  history: 'M13 3c-4.97 0-9 4.03-9 9H1l3.89 3.89.07.14L9 12H6c0-3.87 3.13-7 7-7s7 3.13 7 7-3.13 7-7 7c-1.93 0-3.68-.79-4.94-2.06l-1.42 1.42C8.27 19.99 10.51 21 13 21c4.97 0 9-4.03 9-9s-4.03-9-9-9zm-1 5v5l4.28 2.54.72-1.21-3.5-2.08V8H12z',
+  settings: 'M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58c.18-.14.23-.41.12-.61l-1.92-3.32c-.12-.22-.37-.29-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54c-.04-.24-.24-.41-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96c-.22-.08-.47 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58c-.18.14-.23.41-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z',
+  dashboard: 'M3 13h8V3H3v10zm0 8h8v-6H3v6zm10 0h8V11h-8v10zm0-18v6h8V3h-8z',
+  people: 'M16 11c1.66 0 2.99-1.34 2.99-3S17.66 5 16 5c-1.66 0-3 1.34-3 3s1.34 3 3 3zm-8 0c1.66 0 2.99-1.34 2.99-3S9.66 5 8 5C6.34 5 5 6.34 5 8s1.34 3 3 3zm0 2c-2.33 0-7 1.17-7 3.5V19h14v-2.5c0-2.33-4.67-3.5-7-3.5zm8 0c-.29 0-.62.02-.97.05 1.16.84 1.97 1.97 1.97 3.45V19h6v-2.5c0-2.33-4.67-3.5-7-3.5z',
+  eye: 'M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27-3.11 11-7.5c-1.73-4.39-6-7.5-11-7.5zM12 17c-2.76 0-5-2.24-5-5s2.24-5 5-5 5 2.24 5 5-2.24 5-5 5zm0-8c-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3-1.34-3-3-3z',
+  chev: 'M10 6L8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z',
+  logout: 'M17 7l-1.41 1.41L18.17 11H8v2h10.17l-2.58 2.58L17 17l5-5zM4 5h8V3H4c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h8v-2H4V5z',
+  newfolder: 'M20 6h-8l-2-2H4c-1.11 0-1.99.89-1.99 2L2 18c0 1.11.89 2 2 2h16c1.11 0 2-.89 2-2V8c0-1.11-.89-2-2-2zm-1 8h-3v3h-2v-3h-3v-2h3V9h2v3h3v2z',
+  edit: 'M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zM20.71 7.04c.39-.39.39-1.02 0-1.41l-2.34-2.34c-.39-.39-1.02-.39-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z',
+  copy: 'M16 1H4c-1.1 0-2 .9-2 2v14h2V3h12V1zm3 4H8c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h11c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2zm0 16H8V7h11v14z',
+  storage: 'M2 20h20v-4H2v4zm2-3h2v2H4v-2zM2 4v4h20V4H2zm4 3H4V5h2v2zm-4 7h20v-4H2v4zm2-3h2v2H4v-2z',
+  restore: 'M13 3c-4.97 0-9 4.03-9 9H1l3.89 3.89.07.14L9 12H6c0-3.87 3.13-7 7-7s7 3.13 7 7-3.13 7-7 7c-1.93 0-3.68-.79-4.94-2.06l-1.42 1.42C8.27 19.99 10.51 21 13 21c4.97 0 9-4.03 9-9s-4.03-9-9-9z',
+  move: 'M20 6h-8l-2-2H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2zm-6 12v-3h-4v-4h4V8l5 5-5 5z',
+  devices: 'M4 6h18V4H4c-1.1 0-2 .9-2 2v11H0v3h14v-3H4V6zm19 2h-6c-.55 0-1 .45-1 1v10c0 .55.45 1 1 1h6c.55 0 1-.45 1-1V9c0-.55-.45-1-1-1zm-1 9h-4v-7h4v7z',
+  key: 'M12.65 10C11.83 7.67 9.61 6 7 6c-3.31 0-6 2.69-6 6s2.69 6 6 6c2.61 0 4.83-1.67 5.65-4H17v4h4v-4h2v-4H12.65zM7 14c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2z',
+  warn: 'M1 21h22L12 2 1 21zm12-3h-2v-2h2v2zm0-4h-2v-4h2v4z',
+  refresh: 'M17.65 6.35C16.2 4.9 14.21 4 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08c-.82 2.33-3.04 4-5.65 4-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z',
+};
+
+class Place extends Directive {
+  render(_props: Record<string, string>) {
+    return nothing;
+  }
+  update(part: ElementPart, [props]: [Record<string, string>]) {
+    const style = (part.element as HTMLElement).style;
+    for (const [k, v] of Object.entries(props)) style.setProperty(k, v);
+    return nothing;
+  }
+}
+
+const place = directive(Place);
+
+const ic = (name: string) => svg`<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d=${P[name]} /></svg>`;
+
+const EXT: Record<string, string> = {};
+for (const [kind, list] of Object.entries({
+  image: 'jpg jpeg png gif webp heic heif avif bmp tif tiff svg raw cr2 nef arw dng',
+  video: 'mp4 mov mkv avi webm m4v wmv flv mpg mpeg 3gp',
+  audio: 'mp3 wav flac aac ogg opus m4a wma aiff',
+  pdf: 'pdf',
+  archive: 'zip tar gz tgz bz2 xz 7z rar zst iso dmg',
+  code: 'js ts tsx jsx rs py go java c h cpp hpp cs rb php sh json yaml yml toml xml html css sql md',
+})) {
+  for (const e of list.split(' ')) EXT[e] = kind;
+}
+
+function fileKind(item: Pick<Item, 'kind' | 'name'>): string {
+  if (item.kind === 'folder') return 'folder';
+  const dot = item.name.lastIndexOf('.');
+  return (dot > 0 && EXT[item.name.slice(dot + 1).toLowerCase()]) || 'doc';
+}
+
+const KIND_ICON: Record<string, string> = {
+  folder: 'folder', image: 'image', video: 'video', audio: 'audio', pdf: 'doc', archive: 'archive', code: 'code', doc: 'doc',
+};
+
+const KIND_LABEL: Record<string, string> = {
+  folder: 'Folder', image: 'Image', video: 'Video', audio: 'Audio', pdf: 'PDF', archive: 'Archive', code: 'Code', doc: 'File',
+};
+
+function itemIcon(item: Pick<Item, 'kind' | 'name'>): TemplateResult {
+  const kind = fileKind(item);
+  return html`<span class="ficon c-${kind}">${ic(KIND_ICON[kind])}</span>`;
+}
+
+function bytes(n: number): string {
+  if (n < 1024) return `${n} B`;
+  const units = ['KB', 'MB', 'GB', 'TB', 'PB'];
+  let v = n / 1024;
+  let u = 0;
+  while (v >= 1024 && u < units.length - 1) {
+    v /= 1024;
+    u++;
+  }
+  return `${v >= 100 ? v.toFixed(0) : v.toFixed(1)} ${units[u]}`;
+}
+
+const dateFmt = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' });
+const timeFmt = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+const date = (s: string) => dateFmt.format(new Date(s));
+const dateTime = (s: string) => timeFmt.format(new Date(s));
+
+function ago(s: string | null): string {
+  if (!s) return 'Never';
+  const sec = (Date.now() - new Date(s).getTime()) / 1000;
+  if (sec < 60) return 'Just now';
+  if (sec < 3600) return `${Math.floor(sec / 60)} min ago`;
+  if (sec < 86400) return `${Math.floor(sec / 3600)} h ago`;
+  if (sec < 86400 * 7) return `${Math.floor(sec / 86400)} d ago`;
+  return date(s);
+}
+
+function initials(name: string): string {
+  const parts = name.trim().split(/\s+/);
+  return ((parts[0]?.[0] ?? '') + (parts.length > 1 ? parts[parts.length - 1][0] : '')) || '?';
+}
+
+function device(ua: string | null): string {
+  if (!ua) return 'Unknown device';
+  const browser = /Edg\//.test(ua) ? 'Edge' : /Firefox\//.test(ua) ? 'Firefox' : /Chrome\//.test(ua) ? 'Chrome' : /Safari\//.test(ua) ? 'Safari' : 'Browser';
+  const os = /Windows/.test(ua) ? 'Windows' : /Android/.test(ua) ? 'Android' : /iPhone|iPad/.test(ua) ? 'iOS' : /Mac OS X/.test(ua) ? 'macOS' : /Linux/.test(ua) ? 'Linux' : 'Unknown OS';
+  return `${browser} on ${os}`;
+}
+
+function randomPassword(): string {
+  const alphabet = 'abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const out: string[] = [];
+  const buf = new Uint32Array(16);
+  crypto.getRandomValues(buf);
+  for (const v of buf) out.push(alphabet[v % alphabet.length]);
+  return `${out.slice(0, 4).join('')}-${out.slice(4, 8).join('')}-${out.slice(8, 12).join('')}-${out.slice(12).join('')}`;
+}
+
+const ROLE_LABEL: Record<Role, string> = { admin: 'Admin', user: 'User', readonly: 'Read-only' };
+
+function wave(key: number, fraction: number): TemplateResult {
+  const w = 300;
+  const x = Math.max(0, Math.min(1, fraction)) * w;
+  const d = 'M-24 7 q6 -5 12 0' + ' t12 0'.repeat(30);
+  return html`<svg class="wave" viewBox="0 0 ${w} 14" preserveAspectRatio="none" aria-hidden="true">
+    ${svg`<defs><clipPath id="wc${key}"><rect x="0" y="0" width=${x} height="14" /></clipPath></defs>
+    ${x < w - 6 ? svg`<line class="track" x1=${Math.min(w - 2, x + 8)} y1="7" x2=${w - 2} y2="7" />` : nothing}
+    <g clip-path="url(#wc${key})"><path class="ind" d=${d} /></g>`}
+  </svg>`;
+}
+
+type View =
+  | { name: 'boot' }
+  | { name: 'setup' }
+  | { name: 'login' }
+  | { name: 'password' }
+  | { name: 'drive'; folder: string | null; owner: string | null }
+  | { name: 'search'; q: string }
+  | { name: 'trash' }
+  | { name: 'admin'; tab: 'overview' | 'users' | 'audit' | 'settings' };
+
+function parseRoute(): View {
+  const path = location.pathname;
+  const q = new URLSearchParams(location.search);
+  if (path === '/search') return { name: 'search', q: q.get('q') ?? '' };
+  if (path === '/trash') return { name: 'trash' };
+  if (path === '/admin') return { name: 'admin', tab: 'overview' };
+  const admin = path.match(/^\/admin\/(users|audit|settings)$/);
+  if (admin) return { name: 'admin', tab: admin[1] as 'users' | 'audit' | 'settings' };
+  const folder = path.match(/^\/drive\/([0-9a-f-]{36})$/);
+  if (folder) return { name: 'drive', folder: folder[1], owner: null };
+  return { name: 'drive', folder: null, owner: q.get('owner') };
+}
+
+class DrivikApp extends LitElement {
+  private me: User | null = null;
+  private view: View = { name: 'boot' };
+  private loading = false;
+  private pageError = '';
+
+  private listing: Listing | null = null;
+  private trashItems: Item[] = [];
+  private results: Item[] = [];
+  private selected: Item | null = null;
+  private showDetails = localStorage.getItem('drivik.details') === '1';
+  private layout: 'grid' | 'list' = localStorage.getItem('drivik.layout') === 'list' ? 'list' : 'grid';
+  private dragging = false;
+
+  private overview: Overview | null = null;
+  private users: UserRow[] = [];
+  private settings: Settings | null = null;
+  private audit: AuditRow[] = [];
+  private auditMore = false;
+  private auditFilter: AuditFilter = { actor: '', action: '', result: '', from: '', to: '' };
+
+  private dialog: (() => TemplateResult) | null = null;
+  private dialogError = '';
+  private busy = false;
+  private menu: { x: number; y: number; body: () => TemplateResult } | null = null;
+  private fabOpen = false;
+  private snacks: Snack[] = [];
+  private uploads: Upload[] = [];
+  private uploading = false;
+  private seq = 0;
+
+  createRenderRoot() {
+    return this;
+  }
+
+  connectedCallback() {
+    super.connectedCallback();
+    this.applyTheme();
+    window.addEventListener('popstate', () => this.route());
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && (this.dialog || this.menu || this.fabOpen)) {
+        this.closeLayers();
+      }
+    });
+    window.addEventListener('beforeunload', (e) => {
+      if (this.uploading) e.preventDefault();
+    });
+    this.boot();
+  }
+
+  private r() {
+    this.requestUpdate();
+  }
+
+  private applyTheme() {
+    const saved = localStorage.getItem('drivik.theme');
+    const dark = saved ? saved === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches;
+    document.documentElement.classList.toggle('dark', dark);
+  }
+
+  private toggleTheme() {
+    const dark = !document.documentElement.classList.contains('dark');
+    localStorage.setItem('drivik.theme', dark ? 'dark' : 'light');
+    this.applyTheme();
+    this.closeLayers();
+  }
+
+  private async boot() {
+    try {
+      const setup = await api<{ needed: boolean }>('GET', '/setup');
+      if (setup.needed) {
+        this.view = { name: 'setup' };
+        return this.r();
+      }
+      this.me = await api<User>('GET', '/me');
+      this.afterLogin();
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) {
+        this.view = { name: 'login' };
+        this.r();
+        return;
+      }
+      this.view = { name: 'login' };
+      this.toast(this.message(e), true);
+    }
+  }
+
+  private afterLogin() {
+    if (!this.me) throw new Error('not signed in');
+    if (this.me.must_change_password) {
+      this.view = { name: 'password' };
+      return this.r();
+    }
+    if (location.pathname === '/' || location.pathname === '/login') history.replaceState(null, '', '/drive');
+    this.route();
+  }
+
+  private go(url: string) {
+    if (location.pathname + location.search !== url) history.pushState(null, '', url);
+    this.route();
+  }
+
+  private nav = (e: Event) => {
+    const a = e.currentTarget as HTMLAnchorElement;
+    const ev = e as MouseEvent;
+    if (ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.button !== 0) return;
+    e.preventDefault();
+    this.go(a.getAttribute('href') ?? '/drive');
+  };
+
+  private route() {
+    if (!this.me) return;
+    let view = parseRoute();
+    if (view.name === 'admin' && this.me.role !== 'admin') {
+      history.replaceState(null, '', '/drive');
+      view = { name: 'drive', folder: null, owner: null };
+    }
+    this.view = view;
+    this.listing = null;
+    this.closeLayers();
+    this.selected = null;
+    this.pageError = '';
+    this.load();
+  }
+
+  private async load() {
+    const v = this.view;
+    // A slower response for a view the user already left must not overwrite the new one.
+    const current = () => this.view === v;
+    this.loading = true;
+    this.r();
+    try {
+      if (v.name === 'drive') {
+        const qs = v.owner ? `?owner=${encodeURIComponent(v.owner)}` : '';
+        const listing = await api<Listing>('GET', `/folders/${v.folder ?? 'root'}/children${qs}`);
+        if (current()) this.listing = listing;
+      } else if (v.name === 'trash') {
+        const items = await api<Item[]>('GET', '/trash');
+        if (current()) this.trashItems = items;
+      } else if (v.name === 'search') {
+        const results = await api<Item[]>('GET', `/search?q=${encodeURIComponent(v.q)}`);
+        if (current()) this.results = results;
+      } else if (v.name === 'admin') {
+        if (v.tab === 'overview') {
+          const overview = await api<Overview>('GET', '/admin/overview');
+          if (current()) this.overview = overview;
+        }
+        if (v.tab === 'users') {
+          const users = await api<UserRow[]>('GET', '/admin/users');
+          if (current()) this.users = users;
+        }
+        if (v.tab === 'settings') {
+          const settings = await api<Settings>('GET', '/admin/settings');
+          if (current()) this.settings = settings;
+        }
+        if (v.tab === 'audit') await this.loadAudit(false);
+      }
+    } catch (e) {
+      if (this.handleAuth(e)) return;
+      if (current()) this.pageError = this.message(e);
+    } finally {
+      if (current()) this.loading = false;
+      this.r();
+    }
+  }
+
+  private handleAuth(e: unknown): boolean {
+    if (e instanceof ApiError && e.status === 401 && this.view.name !== 'login') {
+      this.me = null;
+      this.view = { name: 'login' };
+      this.closeLayers();
+      this.toast('Your session ended. Sign in again.', true);
+      return true;
+    }
+    return false;
+  }
+
+  private message(e: unknown): string {
+    if (e instanceof ApiError) return e.message;
+    if (e instanceof TypeError) return 'Cannot reach the server.';
+    return String(e);
+  }
+
+  private toast(text: string, error = false, action?: Snack['action']) {
+    const key = ++this.seq;
+    this.snacks = [...this.snacks, { key, text, error, action }];
+    this.r();
+    setTimeout(() => {
+      this.snacks = this.snacks.filter((s) => s.key !== key);
+      this.r();
+    }, action ? 8000 : 5000);
+  }
+
+  private closeLayers() {
+    this.dialog = null;
+    this.dialogError = '';
+    this.busy = false;
+    this.menu = null;
+    this.fabOpen = false;
+    this.r();
+  }
+
+  private openDialog(body: () => TemplateResult) {
+    this.menu = null;
+    this.fabOpen = false;
+    this.dialogError = '';
+    this.busy = false;
+    this.dialog = body;
+    this.r();
+    this.updateComplete.then(() => {
+      const first = this.querySelector<HTMLElement>('.dialog [autofocus], .dialog input, .dialog button');
+      first?.focus();
+    });
+  }
+
+  private async act(work: () => Promise<void>) {
+    if (this.busy) return;
+    this.busy = true;
+    this.dialogError = '';
+    this.r();
+    try {
+      await work();
+    } catch (e) {
+      if (this.handleAuth(e)) return;
+      const inline = this.dialog || this.view.name === 'setup' || this.view.name === 'login' || this.view.name === 'password';
+      if (inline) this.dialogError = this.message(e);
+      else this.toast(this.message(e), true);
+    } finally {
+      this.busy = false;
+      this.r();
+    }
+  }
+
+  private openMenu(e: Event, body: () => TemplateResult) {
+    e.stopPropagation();
+    const el = e.currentTarget as HTMLElement;
+    const rect = el.getBoundingClientRect();
+    const x = Math.min(rect.left, window.innerWidth - 240);
+    const y = rect.bottom + 4 + 320 > window.innerHeight ? Math.max(8, rect.top - 320) : rect.bottom + 4;
+    this.fabOpen = false;
+    this.menu = { x, y, body };
+    this.r();
+  }
+
+  private form(e: Event): Record<string, string> {
+    e.preventDefault();
+    const data = new FormData(e.target as HTMLFormElement);
+    const out: Record<string, string> = {};
+    data.forEach((v, k) => (out[k] = String(v)));
+    return out;
+  }
+
+  // Auth screens
+
+  private renderSetup() {
+    const submit = (e: Event) => {
+      const f = this.form(e);
+      if (f.password !== f.confirm) {
+        this.dialogError = 'The passwords do not match.';
+        return this.r();
+      }
+      this.act(async () => {
+        await api('POST', '/setup', {
+          code: f.code.trim(),
+          username: f.username.trim(),
+          display_name: f.display_name.trim(),
+          password: f.password,
+        });
+        this.view = { name: 'login' };
+        this.dialogError = '';
+        this.toast('Admin account created. Sign in to continue.');
+      });
+    };
+    return html`<div class="center-page">
+      <form class="login" @submit=${submit}>
+        <div class="shape-hero">${ic('shield')}</div>
+        <h1>Set up Drivik</h1>
+        <p class="lead muted">Create the first admin account. The setup code is printed in the server log.</p>
+        <div class="field"><label for="code">Setup code</label>
+          <input class="input" id="code" name="code" required autocomplete="off" placeholder="XXXX-XXXX-XXXX-XXXX" /></div>
+        <div class="field"><label for="dn">Display name</label>
+          <input class="input" id="dn" name="display_name" required maxlength="64" /></div>
+        <div class="field"><label for="un">Username</label>
+          <input class="input" id="un" name="username" required minlength="3" maxlength="32" pattern="[a-z0-9._\\-]+"
+            autocomplete="username" title="3 to 32 characters: a-z, 0-9, dot, dash, underscore" /></div>
+        <div class="field"><label for="pw">Password</label>
+          <input class="input" id="pw" name="password" type="password" required minlength="12" autocomplete="new-password" /></div>
+        <div class="field"><label for="pw2">Confirm password</label>
+          <input class="input" id="pw2" name="confirm" type="password" required minlength="12" autocomplete="new-password" /></div>
+        <p class="muted small">At least 12 characters. A long passphrase works well.</p>
+        ${this.dialogError ? html`<p class="error-text" role="alert">${this.dialogError}</p>` : nothing}
+        <div class="form-actions"><span></span>
+          <button class="btn filled lg" ?disabled=${this.busy}>Create admin</button></div>
+      </form>
+    </div>`;
+  }
+
+  private renderLogin() {
+    const submit = (e: Event) => {
+      const f = this.form(e);
+      this.act(async () => {
+        this.me = await api<User>('POST', '/auth/login', { username: f.username.trim(), password: f.password });
+        this.dialogError = '';
+        this.afterLogin();
+      });
+    };
+    return html`<div class="center-page">
+      <form class="login" @submit=${submit}>
+        <div class="shape-hero">${ic('lock')}</div>
+        <h1>Sign in to Drivik</h1>
+        <p class="lead muted">Your files stay on this server.</p>
+        <div class="field"><label for="un">Username</label>
+          <input class="input" id="un" name="username" required autocomplete="username" autofocus /></div>
+        <div class="field"><label for="pw">Password</label>
+          <input class="input" id="pw" name="password" type="password" required autocomplete="current-password" /></div>
+        ${this.dialogError ? html`<p class="error-text" role="alert">${this.dialogError}</p>` : nothing}
+        <div class="form-actions"><span class="muted small">Forgot it? Ask your admin.</span>
+          <button class="btn filled lg" ?disabled=${this.busy}>Sign in</button></div>
+      </form>
+    </div>`;
+  }
+
+  private passwordForm(onDone: () => void, inDialog: boolean) {
+    const submit = (e: Event) => {
+      const f = this.form(e);
+      if (f.new !== f.confirm) {
+        this.dialogError = 'The new passwords do not match.';
+        return this.r();
+      }
+      this.act(async () => {
+        this.me = await api<User>('POST', '/auth/password', { current: f.current, new: f.new });
+        onDone();
+      });
+    };
+    return html`<form @submit=${submit}>
+      <div class="field"><label for="cur">${inDialog ? 'Current password' : 'Temporary password'}</label>
+        <input class="input" id="cur" name="current" type="password" required autocomplete="current-password" /></div>
+      <div class="field"><label for="np">New password</label>
+        <input class="input" id="np" name="new" type="password" required minlength="12" autocomplete="new-password" /></div>
+      <div class="field"><label for="np2">Confirm new password</label>
+        <input class="input" id="np2" name="confirm" type="password" required minlength="12" autocomplete="new-password" /></div>
+      <p class="muted small">At least 12 characters. Other signed-in devices are signed out.</p>
+      ${this.dialogError ? html`<p class="error-text" role="alert">${this.dialogError}</p>` : nothing}
+      <div class=${inDialog ? 'actions' : 'form-actions'}>
+        ${inDialog
+          ? html`<button type="button" class="btn text" @click=${() => this.closeLayers()}>Cancel</button>`
+          : html`<button type="button" class="btn text" @click=${() => this.logout()}>Sign out</button>`}
+        <button class="btn filled ${inDialog ? '' : 'lg'}" ?disabled=${this.busy}>Change password</button>
+      </div>
+    </form>`;
+  }
+
+  private renderForcedPassword() {
+    return html`<div class="center-page">
+      <div class="login">
+        <div class="shape-hero">${ic('key')}</div>
+        <h1>Choose a new password</h1>
+        <p class="lead muted">Your admin gave you a temporary password. Set your own to continue.</p>
+        ${this.passwordForm(() => {
+          this.dialogError = '';
+          this.toast('Password changed.');
+          this.afterLogin();
+        }, false)}
+      </div>
+    </div>`;
+  }
+
+  private async logout() {
+    try {
+      await api('POST', '/auth/logout');
+    } catch (e) {
+      if (!(e instanceof ApiError && e.status === 401)) {
+        this.toast(this.message(e), true);
+        return;
+      }
+    }
+    this.me = null;
+    this.listing = null;
+    this.view = { name: 'login' };
+    history.replaceState(null, '', '/');
+    this.closeLayers();
+  }
+
+  // Shell
+
+  render() {
+    const v = this.view;
+    if (v.name === 'boot') return html`<div class="center-page"></div>${this.renderSnacks()}`;
+    if (v.name === 'setup') return html`${this.renderSetup()}${this.renderSnacks()}`;
+    if (v.name === 'login') return html`${this.renderLogin()}${this.renderSnacks()}`;
+    if (v.name === 'password') return html`${this.renderForcedPassword()}${this.renderSnacks()}`;
+    const me = this.me!;
+    const canAdd = v.name === 'drive' && !!this.listing?.can_write;
+    const railLink = (href: string, icon: string, label: string, on: boolean) =>
+      html`<a href=${href} class=${on ? 'on' : ''} @click=${this.nav} aria-current=${on ? 'page' : 'false'}>
+        <span class="pill">${ic(icon)}</span>${label}</a>`;
+    return html`<div class="app" @click=${() => (this.menu || this.fabOpen) && this.closeLayers()}>
+        <nav class="rail" aria-label="Main">
+          ${canAdd
+            ? html`<button class="fab" aria-label="New" title="New" @click=${(e: Event) => {
+                e.stopPropagation();
+                this.menu = null;
+                this.fabOpen = !this.fabOpen;
+                this.r();
+              }}>${ic('add')}</button>`
+            : html`<div class="fab-space"></div>`}
+          ${railLink('/drive', 'home', 'My Drive', v.name === 'drive' || v.name === 'search')}
+          ${railLink('/trash', 'trash', 'Trash', v.name === 'trash')}
+          ${me.role === 'admin' ? railLink('/admin', 'shield', 'Admin', v.name === 'admin') : nothing}
+          <div class="sep"></div>
+        </nav>
+        <div class="main">
+          <header class="topbar">
+            <a class="logo" href="/drive" @click=${this.nav}><span class="mark">${ic('folder')}</span><span>Drivik</span></a>
+            <form class="search" role="search" @submit=${(e: Event) => {
+              const q = this.form(e).q.trim();
+              if (q) this.go(`/search?q=${encodeURIComponent(q)}`);
+            }}>
+              ${ic('search')}
+              <input name="q" placeholder="Search your drive" aria-label="Search your drive"
+                .value=${v.name === 'search' ? v.q : ''} />
+            </form>
+            <div class="grow"></div>
+            <button class="icon-btn" title="Theme" aria-label="Toggle dark mode" @click=${() => this.toggleTheme()}>${ic('dark')}</button>
+            <button class="avatar" title=${me.display_name} aria-label="Account" @click=${(e: Event) => this.openMenu(e, () => this.accountMenu())}>
+              ${initials(me.display_name)}</button>
+          </header>
+          <div class="content">${this.renderPage()}</div>
+        </div>
+      </div>
+      ${this.fabOpen ? this.renderFabMenu() : nothing}
+      ${this.menu
+        ? html`<div class="menu" role="menu" ${place({ left: `${this.menu.x}px`, top: `${this.menu.y}px` })}
+            @click=${(e: Event) => e.stopPropagation()}>${this.menu.body()}</div>`
+        : nothing}
+      ${this.dialog
+        ? html`<div class="scrim" @click=${(e: Event) => e.target === e.currentTarget && this.closeLayers()}>
+            <div class="dialog" role="dialog" aria-modal="true">${this.dialog()}</div></div>`
+        : nothing}
+      ${this.renderUploads()} ${this.renderSnacks()}
+      <input type="file" id="pick-files" multiple hidden @change=${(e: Event) => this.picked(e, false)} />
+      <input type="file" id="pick-folder" webkitdirectory hidden @change=${(e: Event) => this.picked(e, true)} />`;
+  }
+
+  private accountMenu() {
+    const me = this.me!;
+    return html`<div class="label"><b>${me.display_name}</b><br />${me.username} · ${ROLE_LABEL[me.role]}</div>
+      <hr />
+      <button role="menuitem" @click=${() => this.openSessions()}>${ic('devices')} Signed-in devices</button>
+      <button role="menuitem" @click=${() => this.openDialog(() => html`<h2>Change password</h2>${this.passwordForm(() => {
+        this.closeLayers();
+        this.toast('Password changed. Other devices were signed out.');
+      }, true)}`)}>${ic('key')} Change password</button>
+      <button role="menuitem" @click=${() => this.toggleTheme()}>${ic('dark')} Toggle dark mode</button>
+      <hr />
+      <button role="menuitem" @click=${() => this.logout()}>${ic('logout')} Sign out</button>`;
+  }
+
+  private renderFabMenu() {
+    return html`<div class="fabmenu" @click=${(e: Event) => e.stopPropagation()}>
+      <button @click=${() => this.newFolder()}>${ic('newfolder')} New folder</button>
+      <button @click=${() => this.pick('pick-files')}>${ic('upload')} Upload files</button>
+      <button @click=${() => this.pick('pick-folder')}>${ic('folder')} Upload folder</button>
+    </div>`;
+  }
+
+  private renderSnacks() {
+    return html`<div class="snacks" aria-live="polite">
+      ${this.snacks.map(
+        (s) => html`<div class="snack ${s.error ? 'err' : ''}">${s.text}
+          ${s.action
+            ? html`<button class="btn text" @click=${() => {
+                s.action!.run();
+                this.snacks = this.snacks.filter((x) => x.key !== s.key);
+                this.r();
+              }}>${s.action.label}</button>`
+            : nothing}</div>`,
+      )}
+    </div>`;
+  }
+
+  private renderPage() {
+    const v = this.view;
+    if (v.name === 'drive') return this.renderDrive();
+    if (v.name === 'search') return this.renderSearch(v.q);
+    if (v.name === 'trash') return this.renderTrash();
+    if (v.name === 'admin') return this.renderAdmin(v.tab);
+    return nothing;
+  }
+
+  private renderError() {
+    return html`<div class="notice err">${ic('warn')}<div class="grow">${this.pageError}</div>
+      <button class="btn text" @click=${() => this.load()}>Retry</button></div>`;
+  }
+
+  // Drive
+
+  private driveRoot(): string {
+    const l = this.listing;
+    if (!l || l.owner.id === this.me!.id) return '/drive';
+    return `/drive?owner=${l.owner.id}`;
+  }
+
+  private renderDrive() {
+    const l = this.listing;
+    const mine = !l || l.owner.id === this.me!.id;
+    const rootName = mine ? 'My Drive' : `${l!.owner.display_name}'s drive`;
+    const folders = l?.items.filter((i) => i.kind === 'folder') ?? [];
+    const files = l?.items.filter((i) => i.kind === 'file') ?? [];
+    const dropHandlers = l?.can_write
+      ? {
+          over: (e: DragEvent) => {
+            if (!e.dataTransfer?.types.includes('Files')) return;
+            e.preventDefault();
+            if (!this.dragging) {
+              this.dragging = true;
+              this.r();
+            }
+          },
+          leave: (e: DragEvent) => {
+            if (e.currentTarget === e.target) {
+              this.dragging = false;
+              this.r();
+            }
+          },
+          drop: (e: DragEvent) => this.dropped(e),
+        }
+      : null;
+    return html`<section class="panel ${this.dragging ? 'drop' : ''}"
+        @dragover=${dropHandlers?.over} @dragleave=${dropHandlers?.leave} @drop=${dropHandlers?.drop}>
+        ${!mine
+          ? html`<div class="notice info">${ic('eye')}<div>You are viewing <b>${l!.owner.display_name}</b>'s drive as an admin.
+              Every folder you open and file you download here is recorded in the audit log.</div></div>`
+          : nothing}
+        <div class="head">
+          <nav class="crumbs" aria-label="Folder path">
+            <a href=${this.driveRoot()} @click=${this.nav}>${rootName}</a>
+            ${l?.path.map((c) => html`${ic('chev')}<a href="/drive/${c.id}" @click=${this.nav}>${c.name}</a>`)}
+          </nav>
+          <div class="grow"></div>
+          ${this.layoutToggle()}
+          <button class="icon-btn" title="Details" aria-label="Toggle details" aria-pressed=${this.showDetails}
+            @click=${() => this.toggleDetails()}>${ic('info')}</button>
+        </div>
+        ${this.pageError ? this.renderError() : nothing}
+        ${l && !l.can_write && mine
+          ? html`<div class="notice info">${ic('lock')}<div>Your account is read-only. You can browse and download, but not add or change files.</div></div>`
+          : nothing}
+        ${l && l.items.length === 0 && !this.loading
+          ? html`<div class="empty">
+              <div class="shape-hero soft">${ic('folder')}</div>
+              <h2>${l.folder ? 'This folder is empty' : `${mine ? 'Your drive' : rootName} is empty`}</h2>
+              <p class="muted">${l.can_write ? 'Drop files here, or use the + button to upload or create a folder.' : 'Nothing here yet.'}</p>
+              ${l.can_write ? html`<button class="btn filled" @click=${() => this.pick('pick-files')}>${ic('upload')} Upload files</button>` : nothing}
+            </div>`
+          : nothing}
+        ${this.layout === 'grid' ? this.renderGrid(folders, files) : this.renderList([...folders, ...files], false)}
+      </section>
+      ${this.showDetails ? this.renderDetails() : nothing}`;
+  }
+
+  private layoutToggle() {
+    const set = (layout: 'grid' | 'list') => {
+      this.layout = layout;
+      localStorage.setItem('drivik.layout', layout);
+      this.r();
+    };
+    return html`<div class="group" role="group" aria-label="Layout">
+      <button class=${this.layout === 'grid' ? 'on' : ''} aria-pressed=${this.layout === 'grid'} @click=${() => set('grid')} title="Grid">${ic('grid')}</button>
+      <button class=${this.layout === 'list' ? 'on' : ''} aria-pressed=${this.layout === 'list'} @click=${() => set('list')} title="List">${ic('list')}</button>
+    </div>`;
+  }
+
+  private toggleDetails() {
+    this.showDetails = !this.showDetails;
+    localStorage.setItem('drivik.details', this.showDetails ? '1' : '0');
+    this.r();
+  }
+
+  private select(item: Item) {
+    this.selected = this.selected?.id === item.id ? null : item;
+    this.r();
+  }
+
+  private open(item: Item) {
+    if (item.kind === 'folder') this.go(`/drive/${item.id}`);
+    else this.download(item);
+  }
+
+  private moreButton(item: Item) {
+    return html`<button class="icon-btn" aria-label="More actions for ${item.name}" title="More"
+      @click=${(e: Event) => this.openMenu(e, () => this.itemMenu(item))}>${ic('more')}</button>`;
+  }
+
+  private renderGrid(folders: Item[], files: Item[]) {
+    const sel = this.selected?.id;
+    return html`
+      ${folders.length
+        ? html`<div class="section-label">Folders</div>
+            <div class="grid">
+              ${folders.map(
+                (f) => html`<div class="folder ${sel === f.id ? 'sel' : ''}" tabindex="0" role="button" aria-label="Open folder ${f.name}"
+                    @click=${() => this.open(f)} @keydown=${(e: KeyboardEvent) => e.key === 'Enter' && this.open(f)}>
+                    ${itemIcon(f)}<span class="grow ellipsis" title=${f.name}>${f.name}</span>${this.moreButton(f)}
+                  </div>`,
+              )}
+            </div>`
+        : nothing}
+      ${files.length
+        ? html`<div class="section-label">Files</div>
+            <div class="grid">
+              ${files.map((f) => {
+                const kind = fileKind(f);
+                return html`<div class="card ${sel === f.id ? 'sel' : ''}" tabindex="0" role="button" aria-label=${f.name}
+                    @click=${() => this.select(f)} @dblclick=${() => this.open(f)}
+                    @keydown=${(e: KeyboardEvent) => e.key === 'Enter' && this.open(f)}>
+                    <div class="top">${itemIcon(f)}<span class="grow ellipsis" title=${f.name}>${f.name}</span>${this.moreButton(f)}</div>
+                    <div class="thumb t-${kind}">${ic(KIND_ICON[kind])}</div>
+                  </div>`;
+              })}
+            </div>`
+        : nothing}`;
+  }
+
+  private renderList(items: Item[], withLocation: boolean) {
+    if (!items.length) return nothing;
+    const sel = this.selected?.id;
+    return html`<div class="table-wrap"><table>
+      <thead><tr><th>Name</th>${withLocation ? html`<th>Location</th>` : nothing}<th>Modified</th><th>Size</th><th></th></tr></thead>
+      <tbody>
+        ${items.map(
+          (i) => html`<tr class="click ${sel === i.id ? 'sel' : ''}" tabindex="0"
+              @click=${() => (i.kind === 'folder' ? this.open(i) : this.select(i))} @dblclick=${() => i.kind === 'file' && this.open(i)}
+              @keydown=${(e: KeyboardEvent) => e.key === 'Enter' && this.open(i)}>
+              <td class="wrap"><div class="namecell">${itemIcon(i)}<span>${i.name}</span></div></td>
+              ${withLocation ? html`<td class="muted">${i.parent_name ?? 'My Drive'}</td>` : nothing}
+              <td class="muted">${date(i.updated_at)}</td>
+              <td class="muted">${i.kind === 'folder' ? '—' : bytes(i.size)}</td>
+              <td>${this.moreButton(i)}</td>
+            </tr>`,
+        )}
+      </tbody></table></div>`;
+  }
+
+  private renderDetails() {
+    const item = this.selected ?? this.listing?.folder ?? null;
+    return html`<aside class="side" aria-label="Details">
+      <div class="head"><h2 class="grow">Details</h2>
+        <button class="icon-btn" aria-label="Close details" @click=${() => this.toggleDetails()}>${ic('close')}</button></div>
+      ${item
+        ? html`<div class="thumb t-${fileKind(item)}">${ic(KIND_ICON[fileKind(item)])}</div>
+            <h3 class="detail-name">${item.name}</h3>
+            <dl class="kv">
+              <dt>Type</dt><dd>${KIND_LABEL[fileKind(item)]}</dd>
+              ${item.kind === 'file' ? html`<dt>Size</dt><dd>${bytes(item.size)}</dd>` : nothing}
+              <dt>Owner</dt><dd>${item.owner_name}</dd>
+              <dt>Modified</dt><dd>${dateTime(item.updated_at)}</dd>
+              <dt>Created</dt><dd>${dateTime(item.created_at)}</dd>
+            </dl>
+            ${item.kind === 'file'
+              ? html`<button class="btn tonal" @click=${() => this.download(item)}>${ic('download')} Download</button>`
+              : nothing}
+            <div class="notice mt">${ic('lock')}
+              <div class="small">Encrypted at rest on this server. Only people with access to this drive can open it.</div></div>`
+        : html`<p class="muted">Select a file to see its details.</p>`}
+    </aside>`;
+  }
+
+  private itemMenu(item: Item) {
+    const writable = this.view.name === 'search' ? this.me!.role !== 'readonly' : !!this.listing?.can_write;
+    return html`
+      ${item.kind === 'folder'
+        ? html`<button role="menuitem" @click=${() => this.open(item)}>${ic('folder')} Open</button>`
+        : html`<button role="menuitem" @click=${() => { this.closeLayers(); this.download(item); }}>${ic('download')} Download</button>`}
+      <button role="menuitem" @click=${() => {
+        this.selected = item;
+        if (!this.showDetails) this.toggleDetails();
+        this.closeLayers();
+      }}>${ic('info')} Details</button>
+      ${writable
+        ? html`<hr />
+            <button role="menuitem" @click=${() => this.rename(item)}>${ic('edit')} Rename</button>
+            <button role="menuitem" @click=${() => this.move(item)}>${ic('move')} Move</button>
+            <hr />
+            <button role="menuitem" class="danger" @click=${() => this.trash(item)}>${ic('trash')} Move to trash</button>`
+        : nothing}`;
+  }
+
+  private download(item: Item) {
+    const a = document.createElement('a');
+    a.href = `/api/v1/items/${item.id}/content`;
+    a.download = item.name;
+    document.body.append(a);
+    a.click();
+    a.remove();
+  }
+
+  private nameDialog(title: string, label: string, initial: string, action: string, save: (name: string) => Promise<void>) {
+    this.openDialog(() => html`<h2>${title}</h2>
+      <form @submit=${(e: Event) => {
+        const name = this.form(e).name.trim();
+        this.act(async () => {
+          await save(name);
+          this.closeLayers();
+        });
+      }}>
+        <div class="field"><label for="nm">${label}</label>
+          <input class="input" id="nm" name="name" required maxlength="255" .value=${initial} autofocus
+            @focus=${(e: FocusEvent) => {
+              const input = e.target as HTMLInputElement;
+              const dot = input.value.lastIndexOf('.');
+              input.setSelectionRange(0, dot > 0 ? dot : input.value.length);
+            }} /></div>
+        ${this.dialogError ? html`<p class="error-text" role="alert">${this.dialogError}</p>` : nothing}
+        <div class="actions">
+          <button type="button" class="btn text" @click=${() => this.closeLayers()}>Cancel</button>
+          <button class="btn filled" ?disabled=${this.busy}>${action}</button>
+        </div>
+      </form>`);
+  }
+
+  private newFolder() {
+    const l = this.listing;
+    if (!l) return;
+    this.nameDialog('New folder', 'Folder name', 'Untitled folder', 'Create', async (name) => {
+      await api('POST', '/folders', { parent_id: l.folder?.id ?? null, owner_id: l.owner.id, name });
+      this.toast(`Created “${name}”.`);
+      await this.load();
+    });
+  }
+
+  private rename(item: Item) {
+    this.nameDialog(`Rename ${item.kind}`, 'New name', item.name, 'Rename', async (name) => {
+      await api('POST', `/items/${item.id}/rename`, { name });
+      this.toast(`Renamed to “${name}”.`);
+      await this.load();
+    });
+  }
+
+  private async trash(item: Item) {
+    this.closeLayers();
+    try {
+      await api('POST', `/items/${item.id}/trash`);
+      this.toast(`“${item.name}” moved to trash.`, false, {
+        label: 'Undo',
+        run: () => this.restore(item, false),
+      });
+      await this.load();
+    } catch (e) {
+      if (!this.handleAuth(e)) this.toast(this.message(e), true);
+    }
+  }
+
+  private move(item: Item) {
+    const ownerId = item.owner_id;
+    const state = { listing: null as Listing | null, error: '' };
+    const browse = async (folder: string | null) => {
+      try {
+        state.listing = await api<Listing>('GET', `/folders/${folder ?? 'root'}/children?owner=${ownerId}`);
+        state.error = '';
+      } catch (e) {
+        state.error = this.message(e);
+      }
+      this.r();
+    };
+    this.openDialog(() => {
+      const l = state.listing;
+      const here = l?.folder?.id ?? null;
+      const folders = l?.items.filter((i) => i.kind === 'folder') ?? [];
+      const blocked = here === item.parent_id || l?.path.some((c) => c.id === item.id) || here === item.id;
+      return html`<h2>Move “${item.name}”</h2>
+        <nav class="crumbs sm">
+          <a href="#" @click=${(e: Event) => { e.preventDefault(); browse(null); }}>${ownerId === this.me!.id ? 'My Drive' : `${item.owner_name}'s drive`}</a>
+          ${l?.path.map((c) => html`${ic('chev')}<a href="#" @click=${(e: Event) => { e.preventDefault(); browse(c.id); }}>${c.name}</a>`)}
+        </nav>
+        <div class="picker">
+          ${state.error ? html`<p class="error-text">${state.error}</p>` : nothing}
+          ${l && !folders.length ? html`<p class="muted">No folders here.</p>` : nothing}
+          ${folders.map(
+            (f) => html`<div class="folder" role="button" tabindex="0" aria-disabled=${f.id === item.id}
+                @click=${() => f.id !== item.id && browse(f.id)}
+                @keydown=${(e: KeyboardEvent) => e.key === 'Enter' && f.id !== item.id && browse(f.id)}>
+                ${itemIcon(f)}<span class="grow ellipsis ${f.id === item.id ? 'muted' : ''}">${f.name}</span>${ic('chev')}</div>`,
+          )}
+        </div>
+        ${this.dialogError ? html`<p class="error-text" role="alert">${this.dialogError}</p>` : nothing}
+        <div class="actions">
+          <button class="btn text" @click=${() => this.closeLayers()}>Cancel</button>
+          <button class="btn filled" ?disabled=${this.busy || !l || blocked} @click=${() => this.act(async () => {
+            await api('POST', `/items/${item.id}/move`, { parent_id: here });
+            this.closeLayers();
+            this.toast(`Moved “${item.name}”.`);
+            await this.load();
+          })}>Move here</button>
+        </div>`;
+    });
+    browse(null);
+  }
+
+  // Search
+
+  private renderSearch(q: string) {
+    return html`<section class="panel">
+        <div class="head"><h1 class="grow">Results for “${q}”</h1></div>
+        ${this.pageError ? this.renderError() : nothing}
+        ${!this.loading && !this.results.length && !this.pageError
+          ? html`<div class="empty"><div class="shape-hero soft">${ic('search')}</div><h2>No matches</h2>
+              <p class="muted">Search looks at file and folder names in your drive.</p></div>`
+          : nothing}
+        ${this.renderList(this.results, true)}
+      </section>
+      ${this.showDetails ? this.renderDetails() : nothing}`;
+  }
+
+  // Trash
+
+  private renderTrash() {
+    const days = this.settingsDays();
+    return html`<section class="panel">
+      <div class="head"><h1 class="grow">Trash</h1>
+        ${this.trashItems.length && this.me!.role !== 'readonly'
+          ? html`<button class="btn tonal" @click=${() => this.emptyTrash()}>${ic('trash')} Empty trash</button>`
+          : nothing}</div>
+      <div class="notice info">${ic('info')}<div>Items in trash are deleted forever after ${days}. Restoring a folder brings back everything inside it.</div></div>
+      ${this.pageError ? this.renderError() : nothing}
+      ${!this.loading && !this.trashItems.length && !this.pageError
+        ? html`<div class="empty"><div class="shape-hero soft">${ic('trash')}</div><h2>Trash is empty</h2></div>`
+        : nothing}
+      ${this.trashItems.length
+        ? html`<div class="table-wrap"><table>
+            <thead><tr><th>Name</th><th>Trashed</th><th>Size</th><th></th></tr></thead>
+            <tbody>${this.trashItems.map(
+              (i) => html`<tr>
+                <td class="wrap"><div class="namecell">${itemIcon(i)}<span>${i.name}</span></div></td>
+                <td class="muted">${ago(i.trashed_at)}</td>
+                <td class="muted">${i.kind === 'folder' ? '—' : bytes(i.size)}</td>
+                <td><div class="row end nowrap">
+                  <button class="btn text" @click=${() => this.restore(i, true)}>${ic('restore')} Restore</button>
+                  <button class="btn text" @click=${() => this.deleteForever(i)}>Delete forever</button></div></td>
+              </tr>`,
+            )}</tbody></table></div>`
+        : nothing}
+    </section>`;
+  }
+
+  private settingsDays(): string {
+    const d = this.settings?.trash_days;
+    return d ? `${d} days` : 'the period your admin set';
+  }
+
+  private async restore(item: Item, fromTrash: boolean) {
+    try {
+      const back = await api<Item>('POST', `/items/${item.id}/restore`);
+      this.toast(back.parent_id === item.parent_id ? `Restored “${item.name}”.` : `Restored “${item.name}” to My Drive because its folder is in trash.`);
+      if (fromTrash || this.view.name === 'drive') await this.load();
+    } catch (e) {
+      if (!this.handleAuth(e)) this.toast(this.message(e), true);
+    }
+  }
+
+  private confirm(title: string, body: string, action: string, run: () => Promise<void>) {
+    this.openDialog(() => html`<h2>${title}</h2><p class="muted">${body}</p>
+      ${this.dialogError ? html`<p class="error-text" role="alert">${this.dialogError}</p>` : nothing}
+      <div class="actions">
+        <button class="btn text" @click=${() => this.closeLayers()}>Cancel</button>
+        <button class="btn danger" ?disabled=${this.busy} @click=${() => this.act(async () => {
+          const shown = this.dialog;
+          await run();
+          if (this.dialog === shown) this.closeLayers();
+        })}>${action}</button>
+      </div>`);
+  }
+
+  private deleteForever(item: Item) {
+    this.confirm(`Delete “${item.name}” forever?`, 'This cannot be undone. The file data is removed from the disk.', 'Delete forever', async () => {
+      await api('DELETE', `/items/${item.id}`);
+      this.toast(`Deleted “${item.name}” forever.`);
+      await this.load();
+    });
+  }
+
+  private emptyTrash() {
+    this.confirm('Empty trash?', `All ${this.trashItems.length} items in trash are deleted forever. This cannot be undone.`, 'Empty trash', async () => {
+      await api('POST', '/trash/empty');
+      this.toast('Trash emptied.');
+      await this.load();
+    });
+  }
+
+  // Uploads
+
+  private pick(id: string) {
+    this.closeLayers();
+    this.querySelector<HTMLInputElement>(`#${id}`)?.click();
+  }
+
+  private picked(e: Event, folder: boolean) {
+    const input = e.target as HTMLInputElement;
+    const files = Array.from(input.files ?? []);
+    input.value = '';
+    if (!files.length) return;
+    if (folder) this.uploadFolder(files);
+    else this.queue(files, this.listing!.folder?.id ?? null);
+  }
+
+  private dropped(e: DragEvent) {
+    e.preventDefault();
+    this.dragging = false;
+    this.r();
+    const dt = e.dataTransfer;
+    if (!dt) return;
+    const dirs = Array.from(dt.items).filter((i) => i.webkitGetAsEntry?.()?.isDirectory);
+    const files = Array.from(dt.files).filter((f) => !dirs.some((d) => d.getAsFile()?.name === f.name));
+    if (dirs.length) this.toast('Folders cannot be dropped. Use + then Upload folder.', true);
+    if (files.length) this.queue(files, this.listing!.folder?.id ?? null);
+  }
+
+  private async uploadFolder(files: File[]) {
+    const l = this.listing!;
+    const ownerId = l.owner.id;
+    const made = new Map<string, string | null>([['', l.folder?.id ?? null]]);
+    const ensure = async (dir: string): Promise<string | null> => {
+      if (made.has(dir)) return made.get(dir)!;
+      const cut = dir.lastIndexOf('/');
+      const parent = await ensure(cut < 0 ? '' : dir.slice(0, cut));
+      const name = cut < 0 ? dir : dir.slice(cut + 1);
+      const created = await api<Item>('POST', '/folders', { parent_id: parent, owner_id: ownerId, name });
+      made.set(dir, created.id);
+      return created.id;
+    };
+    try {
+      const entries: { file: File; parent: string | null }[] = [];
+      for (const file of files) {
+        const rel = file.webkitRelativePath || file.name;
+        const cut = rel.lastIndexOf('/');
+        entries.push({ file, parent: await ensure(cut < 0 ? '' : rel.slice(0, cut)) });
+      }
+      await this.load();
+      for (const { file, parent } of entries) this.enqueue(file, parent, ownerId, 'fail');
+      this.pump();
+    } catch (e) {
+      if (this.handleAuth(e)) return;
+      const top = (files[0].webkitRelativePath || '').split('/')[0];
+      this.toast(e instanceof ApiError && e.code === 'NAME_CONFLICT' ? `A folder named “${top}” already exists here.` : this.message(e), true);
+      await this.load();
+    }
+  }
+
+  private queue(files: File[], parentId: string | null) {
+    const ownerId = this.listing!.owner.id;
+    const taken = new Set(this.listing!.items.map((i) => i.name.toLowerCase()));
+    const clashes = files.filter((f) => taken.has(f.name.toLowerCase()));
+    const add = (conflict: Conflict, only?: File[]) => {
+      for (const f of only ?? files) this.enqueue(f, parentId, ownerId, conflict);
+      this.pump();
+    };
+    if (!clashes.length) return add('fail');
+    const clashFolder = clashes.some((f) => this.listing!.items.find((i) => i.name.toLowerCase() === f.name.toLowerCase())?.kind === 'folder');
+    this.openDialog(() => html`<h2>${clashes.length === 1 ? `“${clashes[0].name}” already exists` : `${clashes.length} files already exist`}</h2>
+      <p class="muted">Choose what to do with files whose names are already in this folder.</p>
+      ${clashFolder ? html`<p class="muted small">A file cannot replace a folder. Those files are kept as separate copies.</p>` : nothing}
+      <div class="actions">
+        <button class="btn text" @click=${() => {
+          this.closeLayers();
+          const rest = files.filter((f) => !clashes.includes(f));
+          if (rest.length) add('fail', rest);
+        }}>Skip them</button>
+        <button class="btn tonal" @click=${() => { this.closeLayers(); add('rename'); }}>Keep both</button>
+        <button class="btn filled" @click=${() => { this.closeLayers(); add(clashFolder ? 'rename' : 'replace'); }}>Replace</button>
+      </div>`);
+  }
+
+  private enqueue(file: File, parentId: string | null, ownerId: string, conflict: Conflict) {
+    this.uploads = [
+      ...this.uploads,
+      { key: ++this.seq, file, name: file.name, parentId, ownerId, conflict, id: null, sent: 0, status: 'waiting', error: '', abort: null },
+    ];
+    this.r();
+  }
+
+  private async pump() {
+    if (this.uploading) return;
+    this.uploading = true;
+    try {
+      for (;;) {
+        const next = this.uploads.find((u) => u.status === 'waiting');
+        if (!next) break;
+        await this.send(next);
+      }
+    } finally {
+      this.uploading = false;
+      this.r();
+    }
+    if (this.view.name === 'drive') this.load();
+  }
+
+  private async send(u: Upload) {
+    u.status = 'uploading';
+    u.error = '';
+    this.r();
+    try {
+      if (!u.id) {
+        const st = await api<UploadState>('POST', '/uploads', {
+          parent_id: u.parentId,
+          owner_id: u.ownerId,
+          name: u.name,
+          size: u.file.size,
+          on_conflict: u.conflict,
+        });
+        u.id = st.id;
+        u.sent = st.received;
+        if (u.status !== 'uploading') {
+          await this.discardUpload(st.id);
+          return;
+        }
+      } else {
+        u.sent = (await api<UploadState>('GET', `/uploads/${u.id}`)).received;
+      }
+      while (u.sent < u.file.size) {
+        if (u.status !== 'uploading') return;
+        const end = Math.min(u.file.size, u.sent + PIECE);
+        u.abort = new AbortController();
+        const res = await fetch(`/api/v1/uploads/${u.id}`, {
+          signal: u.abort.signal,
+          method: 'PUT',
+          headers: { 'X-Drivik': '1', 'Upload-Offset': String(u.sent), 'Content-Type': 'application/octet-stream' },
+          credentials: 'same-origin',
+          body: u.file.slice(u.sent, end),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new ApiError(res.status, data.code ?? 'ERROR', data.message ?? `Upload failed (${res.status}).`);
+        u.sent = (data as UploadState).received;
+        this.r();
+      }
+      if (u.status !== 'uploading') return;
+      await api<Item>('POST', `/uploads/${u.id}/complete`);
+      u.status = 'done';
+    } catch (e) {
+      if (this.handleAuth(e)) {
+        u.status = 'failed';
+        return;
+      }
+      if (u.status !== 'uploading') return;
+      u.status = 'failed';
+      u.error = e instanceof ApiError && e.code === 'NAME_CONFLICT' ? 'A file with this name now exists here. Rename or remove it, then retry.' : this.message(e);
+      if (e instanceof ApiError && e.status === 404) u.id = null;
+    } finally {
+      this.r();
+    }
+  }
+
+  private async cancelUpload(u: Upload) {
+    const id = u.id;
+    u.status = 'cancelled';
+    u.abort?.abort();
+    this.r();
+    if (id) await this.discardUpload(id);
+  }
+
+  private async discardUpload(id: string) {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await api('DELETE', `/uploads/${id}`);
+        return;
+      } catch (e) {
+        if (e instanceof ApiError && e.code === 'UPLOAD_BUSY' && attempt < 20) {
+          await new Promise((done) => setTimeout(done, 250));
+          continue;
+        }
+        if (!(e instanceof ApiError && e.status === 404)) this.toast(this.message(e), true);
+        return;
+      }
+    }
+  }
+
+  private retryUpload(u: Upload) {
+    u.status = 'waiting';
+    this.pump();
+  }
+
+  private renderUploads() {
+    if (!this.uploads.length) return nothing;
+    const active = this.uploads.filter((u) => u.status === 'waiting' || u.status === 'uploading').length;
+    const done = this.uploads.filter((u) => u.status === 'done').length;
+    return html`<div class="uploads" role="region" aria-label="Uploads">
+      <div class="head tight">
+        <h3 class="grow">${active ? `Uploading ${active} ${active === 1 ? 'item' : 'items'}` : `${done} ${done === 1 ? 'upload' : 'uploads'} complete`}</h3>
+        ${!active ? html`<button class="icon-btn" aria-label="Close uploads" @click=${() => { this.uploads = []; this.r(); }}>${ic('close')}</button>` : nothing}
+      </div>
+      ${this.uploads.map((u) => {
+        const frac = u.file.size ? u.sent / u.file.size : u.status === 'done' ? 1 : 0;
+        return html`<div class="up">
+          <div class="l">${itemIcon({ kind: 'file', name: u.name })}<span class="grow ellipsis" title=${u.name}>${u.name}</span>
+            ${u.status === 'done' ? html`<span class="tag ok">${ic('check')} Done</span>` : nothing}
+            ${u.status === 'cancelled' ? html`<span class="tag">Cancelled</span>` : nothing}
+            ${u.status === 'failed' ? html`<button class="btn text" @click=${() => this.retryUpload(u)}>Retry</button>` : nothing}
+            ${u.status === 'waiting' || u.status === 'uploading' || u.status === 'failed'
+              ? html`<button class="icon-btn" aria-label="Cancel upload of ${u.name}" title="Cancel" @click=${() => this.cancelUpload(u)}>${ic('close')}</button>`
+              : nothing}
+          </div>
+          ${u.status === 'uploading' ? wave(u.key, frac) : nothing}
+          <div class="small flush ${u.status === 'failed' ? 'error-text' : 'muted'}">
+            ${u.status === 'failed' ? u.error : u.status === 'waiting' ? `Waiting · ${bytes(u.file.size)}` : `${bytes(u.sent)} of ${bytes(u.file.size)}`}
+          </div>
+        </div>`;
+      })}
+    </div>`;
+  }
+
+  // Sessions
+
+  private openSessions() {
+    this.sessionsDialog(
+      '/me/sessions',
+      html`<h2>Signed-in devices</h2><p class="muted">Sign out any device you do not recognise.</p>`,
+      (s, load) =>
+        s.current
+          ? nothing
+          : html`<button class="btn text" @click=${() => this.act(async () => {
+              await api('DELETE', `/me/sessions/${s.id}`);
+              await load();
+            })}>Sign out</button>`,
+      () => nothing,
+    );
+  }
+
+  private sessionsDialog(
+    url: string,
+    heading: TemplateResult,
+    rowAction: (s: SessionInfo, load: () => Promise<void>) => TemplateResult | typeof nothing,
+    footer: (list: SessionInfo[], load: () => Promise<void>) => TemplateResult | typeof nothing,
+  ) {
+    const state = { list: [] as SessionInfo[], error: '', loaded: false };
+    const load = async () => {
+      try {
+        state.list = await api<SessionInfo[]>('GET', url);
+      } catch (e) {
+        state.error = this.message(e);
+      }
+      state.loaded = true;
+      this.r();
+    };
+    this.openDialog(() => html`${heading}
+      ${state.error ? html`<p class="error-text">${state.error}</p>` : nothing}
+      ${state.loaded && !state.list.length && !state.error ? html`<p class="muted">Not signed in anywhere.</p>` : nothing}
+      ${state.list.map(
+        (s) => html`<div class="setting">
+          ${ic('devices')}
+          <div class="txt"><b>${device(s.user_agent)} ${s.current ? html`<span class="tag ok">This device</span>` : nothing}</b>
+            <span class="muted small">${s.ip ?? 'Unknown IP'} · signed in ${dateTime(s.created_at)} · active ${ago(s.last_seen)}</span></div>
+          ${rowAction(s, load)}
+        </div>`,
+      )}
+      ${this.dialogError ? html`<p class="error-text" role="alert">${this.dialogError}</p>` : nothing}
+      <div class="actions">
+        ${footer(state.list, load)}
+        <button class="btn filled" @click=${() => this.closeLayers()}>Done</button>
+      </div>`);
+    load();
+  }
+
+  // Admin
+
+  private renderAdmin(tab: 'overview' | 'users' | 'audit' | 'settings') {
+    const tabLink = (href: string, icon: string, label: string, on: boolean) =>
+      html`<button class=${on ? 'on' : ''} aria-pressed=${on} @click=${() => this.go(href)}>${ic(icon)} ${label}</button>`;
+    return html`<section class="panel">
+      <div class="head">
+        <h1 class="grow">Admin</h1>
+        <div class="group" role="group" aria-label="Admin sections">
+          ${tabLink('/admin', 'dashboard', 'Overview', tab === 'overview')}
+          ${tabLink('/admin/users', 'people', 'Users', tab === 'users')}
+          ${tabLink('/admin/audit', 'history', 'Audit log', tab === 'audit')}
+          ${tabLink('/admin/settings', 'settings', 'Settings', tab === 'settings')}
+        </div>
+      </div>
+      ${this.pageError ? this.renderError() : nothing}
+      ${tab === 'overview' ? this.renderOverview() : nothing}
+      ${tab === 'users' ? this.renderUsers() : nothing}
+      ${tab === 'audit' ? this.renderAudit() : nothing}
+      ${tab === 'settings' ? this.renderSettings() : nothing}
+    </section>`;
+  }
+
+  private renderOverview() {
+    const o = this.overview;
+    if (!o) return nothing;
+    const usedDisk = o.total_bytes - o.free_bytes;
+    const pct = o.total_bytes ? (usedDisk / o.total_bytes) * 100 : 0;
+    return html`
+      <div class="stats">
+        <div class="stat pri">
+          <div class="row">${ic('storage')}<b>Disk</b></div>
+          <div class="v">${bytes(o.free_bytes)} free</div>
+          <div class="small">${bytes(usedDisk)} of ${bytes(o.total_bytes)} used on the data disk</div>
+          <div class="bar"><i ${place({ width: `${pct.toFixed(1)}%` })}></i></div>
+        </div>
+        <div class="stat"><div class="row muted">${ic('folder')}<b>Drivik files</b></div>
+          <div class="v">${bytes(o.used_bytes)}</div><div class="muted small">${o.files} files in ${o.folders} folders</div></div>
+        <div class="stat ter"><div class="row">${ic('people')}<b>Users</b></div>
+          <div class="v">${o.users_active}</div><div class="small">active · ${o.users_disabled} disabled</div></div>
+        <div class="stat"><div class="row muted">${ic('upload')}<b>Uploads</b></div>
+          <div class="v">${o.uploads_in_progress}</div><div class="muted small">in progress or paused</div></div>
+      </div>
+      <h3 class="section-label">Security</h3>
+      ${o.tls_self_signed
+        ? html`<div class="notice warn">${ic('warn')}<div><b>Self-signed certificate.</b> Browsers show a warning until you trust it
+            or set DRIVIK_TLS_CERT and DRIVIK_TLS_KEY to your own certificate.</div></div>`
+        : html`<div class="notice ok">${ic('check')}<div>Serving HTTPS with your own certificate.</div></div>`}
+      <div class="notice warn">${ic('lock')}<div><b>Password-only sign-in.</b> Two-factor sign-in is not available yet.
+        Keep Drivik on your LAN or behind a VPN, and do not expose it directly to the internet.</div></div>
+      <div class="notice ok">${ic('shield')}<div>Files are encrypted at rest. Drivik makes no outbound connections.</div></div>
+      <div class="notice info">${ic('key')}<div>Back up <code>/config/master.key</code> together with the database and <code>/data</code>.
+        Without the key, files cannot be decrypted.</div></div>
+      <p class="muted small">Drivik ${o.version}</p>`;
+  }
+
+  private renderUsers() {
+    return html`
+      <div class="row mb">
+        <span class="grow muted">${this.users.length} ${this.users.length === 1 ? 'account' : 'accounts'}</span>
+        <button class="btn filled" @click=${() => this.addUser()}>${ic('personadd')} Add user</button>
+      </div>
+      <div class="table-wrap"><table>
+        <thead><tr><th>User</th><th>Role</th><th>Status</th><th>Storage</th><th>Last active</th><th></th></tr></thead>
+        <tbody>${this.users.map((u) => {
+          const locked = u.locked_until && new Date(u.locked_until) > new Date();
+          return html`<tr>
+            <td><div class="namecell"><span class="avatar sm">${initials(u.display_name)}</span>
+              <div><div>${u.display_name}${u.id === this.me!.id ? html` <span class="muted">(you)</span>` : nothing}</div>
+              <div class="muted small">${u.username}</div></div></div></td>
+            <td><span class="tag ${u.role === 'admin' ? 'pri' : ''}">${ROLE_LABEL[u.role]}</span></td>
+            <td>${u.disabled
+              ? html`<span class="tag err">Disabled</span>`
+              : locked
+                ? html`<span class="tag warn">Locked</span>`
+                : u.must_change_password
+                  ? html`<span class="tag warn">Must set password</span>`
+                  : html`<span class="tag ok">Active</span>`}</td>
+            <td class="muted">${bytes(u.used_bytes)} · ${u.files} files</td>
+            <td class="muted">${ago(u.last_active)}</td>
+            <td><button class="icon-btn" aria-label="Actions for ${u.username}" @click=${(e: Event) => this.openMenu(e, () => this.userMenu(u))}>${ic('more')}</button></td>
+          </tr>`;
+        })}</tbody>
+      </table></div>`;
+  }
+
+  private userMenu(u: UserRow) {
+    const self = u.id === this.me!.id;
+    return html`
+      <button role="menuitem" @click=${() => this.editUser(u)}>${ic('edit')} Edit</button>
+      ${u.role !== 'readonly' || u.files > 0
+        ? html`<button role="menuitem" @click=${() => this.go(u.id === this.me!.id ? '/drive' : `/drive?owner=${u.id}`)}>${ic('folder')} Open drive</button>`
+        : nothing}
+      <button role="menuitem" @click=${() => this.userSessions(u)}>${ic('devices')} Sessions</button>
+      ${self ? nothing : html`<button role="menuitem" @click=${() => this.resetPassword(u)}>${ic('key')} Reset password</button>`}
+      ${self
+        ? nothing
+        : html`<hr /><button role="menuitem" class=${u.disabled ? '' : 'danger'} @click=${() => this.act(async () => {
+            this.closeLayers();
+            await api('PATCH', `/admin/users/${u.id}`, { disabled: !u.disabled });
+            this.toast(u.disabled ? `${u.display_name} can sign in again.` : `${u.display_name} is disabled and signed out.`);
+            await this.load();
+          })}>${ic(u.disabled ? 'check' : 'lock')} ${u.disabled ? 'Enable' : 'Disable'}</button>`}`;
+  }
+
+  private roleSelect(value: Role) {
+    return html`<select class="input" id="role" name="role">
+      ${(['user', 'readonly', 'admin'] as Role[]).map((r) => html`<option value=${r} ?selected=${r === value}>${ROLE_LABEL[r]}</option>`)}
+    </select>`;
+  }
+
+  private shownPassword(title: string, who: string, password: string) {
+    this.openDialog(() => html`<h2>${title}</h2>
+      <p class="muted">Give this temporary password to <b>${who}</b>. It is shown only once. They must choose a new one when they sign in.</p>
+      <div class="secret">${password}</div>
+      <div class="actions">
+        <button class="btn tonal" @click=${() => navigator.clipboard?.writeText(password).then(() => this.toast('Copied.'), () => this.toast('Copy failed. Select the text instead.', true))}>${ic('copy')} Copy</button>
+        <button class="btn filled" @click=${() => this.closeLayers()}>Done</button>
+      </div>`);
+  }
+
+  private addUser() {
+    let password = randomPassword();
+    this.openDialog(() => html`<h2>Add user</h2>
+      <form @submit=${(e: Event) => {
+        const f = this.form(e);
+        this.act(async () => {
+          await api('POST', '/admin/users', { username: f.username.trim(), display_name: f.display_name.trim(), role: f.role, password: f.password });
+          await this.load();
+          this.shownPassword('User added', f.display_name.trim(), f.password);
+        });
+      }}>
+        <div class="field"><label for="dn">Display name</label><input class="input" id="dn" name="display_name" required maxlength="64" autofocus /></div>
+        <div class="field"><label for="un">Username</label>
+          <input class="input" id="un" name="username" required minlength="3" maxlength="32" pattern="[a-z0-9._\\-]+" autocomplete="off"
+            title="3 to 32 characters: a-z, 0-9, dot, dash, underscore" /></div>
+        <div class="field"><label for="role">Role</label>${this.roleSelect('user')}</div>
+        <div class="field"><label for="tp">Temporary password</label>
+          <div class="row"><input class="input grow" id="tp" name="password" required minlength="12" .value=${password} autocomplete="off" />
+            <button type="button" class="icon-btn" title="New password" aria-label="Generate another password"
+              @click=${() => { password = randomPassword(); this.r(); }}>${ic('refresh')}</button></div></div>
+        <p class="muted small">Admin: everything, including the admin portal. User: own drive. Read-only: browse and download only.</p>
+        ${this.dialogError ? html`<p class="error-text" role="alert">${this.dialogError}</p>` : nothing}
+        <div class="actions">
+          <button type="button" class="btn text" @click=${() => this.closeLayers()}>Cancel</button>
+          <button class="btn filled" ?disabled=${this.busy}>Add user</button>
+        </div>
+      </form>`);
+  }
+
+  private editUser(u: UserRow) {
+    this.openDialog(() => html`<h2>Edit ${u.username}</h2>
+      <form @submit=${(e: Event) => {
+        const f = this.form(e);
+        this.act(async () => {
+          await api('PATCH', `/admin/users/${u.id}`, { display_name: f.display_name.trim(), role: f.role });
+          this.closeLayers();
+          this.toast('Saved.');
+          await this.load();
+        });
+      }}>
+        <div class="field"><label for="dn">Display name</label><input class="input" id="dn" name="display_name" required maxlength="64" .value=${u.display_name} /></div>
+        <div class="field"><label for="role">Role</label>${this.roleSelect(u.role)}</div>
+        ${this.dialogError ? html`<p class="error-text" role="alert">${this.dialogError}</p>` : nothing}
+        <div class="actions">
+          <button type="button" class="btn text" @click=${() => this.closeLayers()}>Cancel</button>
+          <button class="btn filled" ?disabled=${this.busy}>Save</button>
+        </div>
+      </form>`);
+  }
+
+  private resetPassword(u: UserRow) {
+    this.confirm(`Reset password for ${u.display_name}?`, 'A new temporary password is created and all their devices are signed out.', 'Reset password', async () => {
+      const password = randomPassword();
+      await api('POST', `/admin/users/${u.id}/password`, { password });
+      await this.load();
+      this.shownPassword('Password reset', u.display_name, password);
+    });
+  }
+
+  private userSessions(u: UserRow) {
+    this.sessionsDialog(
+      `/admin/users/${u.id}/sessions`,
+      html`<h2>${u.display_name}'s sessions</h2>`,
+      () => nothing,
+      (list, load) =>
+        list.length && u.id !== this.me!.id
+          ? html`<button class="btn danger" ?disabled=${this.busy} @click=${() => this.act(async () => {
+              await api('POST', `/admin/users/${u.id}/sessions/revoke`);
+              this.toast(`${u.display_name} was signed out everywhere.`);
+              await load();
+            })}>Sign out everywhere</button>`
+          : nothing,
+    );
+  }
+
+  private auditQuery(before?: number): string {
+    const f = this.auditFilter;
+    const p = new URLSearchParams();
+    if (f.actor.trim()) p.set('actor', f.actor.trim());
+    if (f.action) p.set('action', f.action);
+    if (f.result) p.set('result', f.result);
+    if (f.from) p.set('from', new Date(`${f.from}T00:00:00`).toISOString());
+    if (f.to) {
+      const end = new Date(`${f.to}T00:00:00`);
+      end.setDate(end.getDate() + 1);
+      p.set('to', end.toISOString());
+    }
+    if (before !== undefined) p.set('before', String(before));
+    return p.toString();
+  }
+
+  private async loadAudit(more: boolean) {
+    const limit = 100;
+    const before = more ? this.audit[this.audit.length - 1]?.id : undefined;
+    const qs = this.auditQuery(before);
+    const v = this.view;
+    const rows = await api<AuditRow[]>('GET', `/admin/audit?${qs}${qs ? '&' : ''}limit=${limit}`);
+    if (this.view !== v) return;
+    this.audit = more ? [...this.audit, ...rows] : rows;
+    this.auditMore = rows.length === limit;
+  }
+
+  private renderAudit() {
+    const f = this.auditFilter;
+    const apply = (e: Event) => {
+      const v = this.form(e);
+      this.auditFilter = { actor: v.actor, action: v.action, result: v.result, from: v.from, to: v.to };
+      this.load();
+    };
+    const qs = this.auditQuery();
+    return html`
+      <form class="row filters" @submit=${apply}>
+        <div class="field"><label for="a-actor">Actor</label><input class="input sm" id="a-actor" name="actor" placeholder="username" .value=${f.actor} /></div>
+        <div class="field"><label for="a-action">Action</label>
+          <select class="input sm" id="a-action" name="action">
+            ${[
+              ['', 'All actions'], ['sign_', 'Sign-in and sign-out'], ['account.', 'Lockouts'], ['session.', 'Sessions'],
+              ['password.', 'Password changes'], ['user.', 'User management'], ['admin.access', 'Admin access'],
+              ['file.', 'Files'], ['folder.', 'Folders'], ['item.', 'Items'], ['trash.', 'Trash'],
+              ['settings.', 'Settings'], ['audit.', 'Audit exports'], ['setup', 'Setup'],
+            ].map(
+              ([v, label]) => html`<option value=${v} ?selected=${f.action === v}>${label}</option>`,
+            )}
+          </select></div>
+        <div class="field"><label for="a-result">Result</label>
+          <select class="input sm" id="a-result" name="result">
+            ${[['', 'Any'], ['ok', 'OK'], ['denied', 'Denied']].map(([v, label]) => html`<option value=${v} ?selected=${f.result === v}>${label}</option>`)}
+          </select></div>
+        <div class="field"><label for="a-from">From</label><input class="input sm" id="a-from" type="date" name="from" .value=${f.from} /></div>
+        <div class="field"><label for="a-to">To</label><input class="input sm" id="a-to" type="date" name="to" .value=${f.to} /></div>
+        <div class="row field-gap">
+          <button class="btn tonal">Filter</button>
+          <a class="btn outlined" href="/api/v1/admin/audit.csv${qs ? `?${qs}` : ''}" download>${ic('download')} CSV</a>
+        </div>
+      </form>
+      ${!this.loading && !this.audit.length ? html`<p class="muted">No events match.</p>` : nothing}
+      ${this.audit.length
+        ? html`<div class="table-wrap"><table>
+            <thead><tr><th>When</th><th>Actor</th><th>Action</th><th>Target</th><th>Result</th><th>IP</th></tr></thead>
+            <tbody>${this.audit.map(
+              (a) => html`<tr class="click" tabindex="0" @click=${() => this.auditDetails(a)} @keydown=${(e: KeyboardEvent) => e.key === 'Enter' && this.auditDetails(a)}>
+                <td class="muted">${dateTime(a.at)}</td>
+                <td>${a.actor}</td>
+                <td><code>${a.action}</code></td>
+                <td class="wrap">${a.target}</td>
+                <td><span class="tag ${a.result === 'ok' ? 'ok' : 'err'}">${a.result}</span></td>
+                <td class="muted">${a.ip ?? ''}</td>
+              </tr>`,
+            )}</tbody></table></div>`
+        : nothing}
+      ${this.auditMore
+        ? html`<div class="row center mt">
+            <button class="btn tonal" ?disabled=${this.loading} @click=${() => this.act(async () => this.loadAudit(true))}>Load more</button></div>`
+        : nothing}`;
+  }
+
+  private auditDetails(a: AuditRow) {
+    this.openDialog(() => html`<h2>Event #${a.id}</h2>
+      <dl class="kv">
+        <dt>When</dt><dd>${dateTime(a.at)}</dd>
+        <dt>Actor</dt><dd>${a.actor}</dd>
+        <dt>Action</dt><dd><code>${a.action}</code></dd>
+        <dt>Target</dt><dd>${a.target}</dd>
+        <dt>Result</dt><dd>${a.result}</dd>
+        <dt>IP</dt><dd>${a.ip ?? '—'}</dd>
+        <dt>Device</dt><dd>${a.user_agent ? device(a.user_agent) : '—'}</dd>
+      </dl>
+      <div class="secret json">${JSON.stringify(a.details, null, 2)}</div>
+      <div class="actions"><button class="btn filled" @click=${() => this.closeLayers()}>Close</button></div>`);
+  }
+
+  private renderSettings() {
+    const s = this.settings;
+    if (!s) return nothing;
+    const save = (e: Event) => {
+      const f = this.form(e);
+      const next: Settings = {
+        trash_days: Number(f.trash_days),
+        audit_days: Number(f.audit_days),
+        session_idle_hours: Number(f.session_idle_hours),
+      };
+      this.act(async () => {
+        this.settings = await api<Settings>('PUT', '/admin/settings', next);
+        this.toast('Settings saved.');
+      });
+    };
+    const row = (name: keyof Settings, title: string, help: string, min: number, max: number, unit: string) =>
+      html`<div class="setting"><div class="txt"><b>${title}</b><span class="muted small">${help}</span></div>
+        <input class="input sm" type="number" name=${name} min=${min} max=${max} required .value=${String(s[name])} aria-label=${title} />
+        <span class="muted">${unit}</span></div>`;
+    return html`<form class="narrow" @submit=${save}>
+      <div class="card-block">
+        <h3>${ic('trash')} Retention</h3>
+        ${row('trash_days', 'Keep trash for', 'Items in trash are deleted forever after this many days. 1 to 365.', 1, 365, 'days')}
+        ${row('audit_days', 'Keep audit log for', 'Older audit events are removed. 30 to 3650.', 30, 3650, 'days')}
+      </div>
+      <div class="card-block">
+        <h3>${ic('lock')} Sessions</h3>
+        ${row('session_idle_hours', 'Sign out after inactivity', 'Sessions end after this many idle hours, and after 7 days in any case. 1 to 168.', 1, 168, 'hours')}
+      </div>
+      <div class="row end">
+        <button class="btn filled" ?disabled=${this.busy}>Save settings</button>
+      </div>
+    </form>`;
+  }
+}
+
+customElements.define('drivik-app', DrivikApp);

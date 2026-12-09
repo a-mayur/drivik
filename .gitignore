@@ -1,0 +1,6 @@
+/target
+/web/node_modules
+/tests/e2e/node_modules
+/web/dist
+/.env
+/drivik-data

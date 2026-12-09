@@ -1,0 +1,10 @@
+target
+web/node_modules
+web/dist
+docs
+.github
+unraid
+*.md
+.env
+.env.*
+tests

@@ -1,0 +1,26 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>Drivik-Postgres</Name>
+  <Repository>postgres:17-alpine</Repository>
+  <Registry>https://hub.docker.com/_/postgres</Registry>
+  <Network>bridge</Network>
+  <MyIP/>
+  <Shell>sh</Shell>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/a-mayur/drivik/issues</Support>
+  <Project>https://www.postgresql.org/</Project>
+  <Overview>PostgreSQL database for Drivik. Install this first, then install Drivik and set its Database URL to postgres://drivik:PASSWORD@SERVER_IP:5432/drivik with the password you choose here.&#xD;
+&#xD;
+Skip this template if you already run PostgreSQL 15 or newer.</Overview>
+  <Category>Tools:Utilities</Category>
+  <TemplateURL>https://raw.githubusercontent.com/a-mayur/drivik/main/unraid/drivik-postgres.xml</TemplateURL>
+  <Icon>https://raw.githubusercontent.com/a-mayur/drivik/main/unraid/drivik.png</Icon>
+  <ExtraParams>--health-cmd "pg_isready -U drivik -d drivik" --health-interval 10s</ExtraParams>
+  <PostArgs/>
+  <CPUset/>
+  <Config Name="Database port" Target="5432" Default="5432" Mode="tcp" Description="Port Drivik connects to. Change the host side if 5432 is taken." Type="Port" Display="always" Required="true" Mask="false">5432</Config>
+  <Config Name="Database storage" Target="/var/lib/postgresql/data" Default="/mnt/user/appdata/drivik-postgres" Mode="rw" Description="Postgres data. Back this up." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/drivik-postgres</Config>
+  <Config Name="Password" Target="POSTGRES_PASSWORD" Default="" Mode="" Description="A long random password using letters and digits only, so it can go in the Database URL unchanged." Type="Variable" Display="always" Required="true" Mask="true"/>
+  <Config Name="User" Target="POSTGRES_USER" Default="drivik" Mode="" Description="Database user." Type="Variable" Display="advanced" Required="true" Mask="false">drivik</Config>
+  <Config Name="Database" Target="POSTGRES_DB" Default="drivik" Mode="" Description="Database name." Type="Variable" Display="advanced" Required="true" Mask="false">drivik</Config>
+</Container>
