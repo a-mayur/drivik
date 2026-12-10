@@ -261,3 +261,14 @@ select.input { appearance: auto; }
   .app { grid-template-columns: 80px 1fr; }
   .rail a { width: 72px; }
 }
+
+/* Sharing */
+.rail a .pill { position: relative; }
+.badge { position: absolute; top: -4px; right: 4px; min-width: 18px; height: 18px; padding: 0 5px; border-radius: var(--r-full);
+  background: var(--error); color: var(--on-primary); font-size: 11px; line-height: 18px; text-align: center; }
+.stat.click { cursor: pointer; }
+textarea.input { height: auto; padding: 12px 16px; resize: vertical; font: inherit; }
+textarea.input:focus { padding: 11px 15px; }
+.link-page { min-height: 100vh; display: flex; flex-direction: column; max-width: 1100px; margin: 0 auto; padding: 0 16px 24px; }
+.link-page .panel { overflow: visible; }
+.link-page form.narrow { max-width: 420px; margin: 24px auto; }

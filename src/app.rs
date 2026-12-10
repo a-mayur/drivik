@@ -14,6 +14,8 @@ pub struct Settings {
     pub trash_days: i32,
     pub audit_days: i32,
     pub session_idle_hours: i32,
+    pub link_max_days: i32,
+    pub link_password_required: bool,
 }
 
 impl Settings {
@@ -27,7 +29,8 @@ impl Settings {
         };
         check("trash_days", self.trash_days, 1, 365)?;
         check("audit_days", self.audit_days, 30, 3650)?;
-        check("session_idle_hours", self.session_idle_hours, 1, 168)
+        check("session_idle_hours", self.session_idle_hours, 1, 168)?;
+        check("link_max_days", self.link_max_days, 1, 365)
     }
 }
 
@@ -41,6 +44,7 @@ pub struct App {
     pub dummy_hash: String,
     pub login_attempts: Mutex<HashMap<String, (u32, Instant)>>,
     pub busy_uploads: Mutex<HashSet<Uuid>>,
+    pub link_attempts: Mutex<HashMap<String, (u32, Instant)>>,
 }
 
 pub type AppState = Arc<App>;

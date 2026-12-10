@@ -35,6 +35,8 @@ impl<S: Send + Sync> FromRequestParts<S> for Client {
 pub enum Actor<'a> {
     User(&'a User),
     Named(&'a str),
+    /// A visitor using a share link.
+    Link(Uuid),
     System,
 }
 
@@ -64,6 +66,7 @@ pub async fn record(
     let (actor_id, label): (Option<Uuid>, String) = match actor {
         Actor::User(u) => (Some(u.id), u.username.clone()),
         Actor::Named(n) => (None, n.to_string()),
+        Actor::Link(id) => (None, format!("link {}", &id.simple().to_string()[..8])),
         Actor::System => (None, "system".into()),
     };
     let result = sqlx::query(

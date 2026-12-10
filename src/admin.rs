@@ -261,6 +261,8 @@ pub struct Overview {
     users_active: i64,
     users_disabled: i64,
     uploads_in_progress: i64,
+    links_pending: i64,
+    links_active: i64,
     tls_self_signed: bool,
     version: &'static str,
 }
@@ -276,6 +278,12 @@ pub async fn overview(State(app): State<AppState>) -> AppResult<Json<Overview>> 
     )
     .fetch_one(&app.db)
     .await?;
+    let (links_pending, links_active): (i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE status = 'pending'), count(*) FILTER (WHERE status = 'active' AND expires_at > now() \
+         AND (max_downloads IS NULL OR downloads < max_downloads)) FROM links",
+    )
+    .fetch_one(&app.db)
+    .await?;
     let uploads_in_progress: i64 = sqlx::query_scalar("SELECT count(*) FROM uploads")
         .fetch_one(&app.db)
         .await?;
@@ -288,6 +296,8 @@ pub async fn overview(State(app): State<AppState>) -> AppResult<Json<Overview>> 
         users_active,
         users_disabled,
         uploads_in_progress,
+        links_pending,
+        links_active,
         tls_self_signed: app.tls_self_signed,
         version: env!("CARGO_PKG_VERSION"),
     }))
@@ -305,10 +315,13 @@ pub async fn put_settings(
 ) -> AppResult<Json<Settings>> {
     body.validate()
         .map_err(|m| AppError::bad_request("INVALID_SETTING", m))?;
-    sqlx::query("UPDATE settings SET trash_days = $1, audit_days = $2, session_idle_hours = $3 WHERE id = 1")
+    sqlx::query("UPDATE settings SET trash_days = $1, audit_days = $2, session_idle_hours = $3, link_max_days = $4, \
+         link_password_required = $5 WHERE id = 1")
         .bind(body.trash_days)
         .bind(body.audit_days)
         .bind(body.session_idle_hours)
+        .bind(body.link_max_days)
+        .bind(body.link_password_required)
         .execute(&app.db)
         .await?;
     let old = std::mem::replace(

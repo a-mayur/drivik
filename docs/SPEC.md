@@ -1,6 +1,20 @@
 # Drivik — self-hosted private drive (design spec)
 
-Status: v0.1 (Core) is implemented. Later sections describe the planned versions in [section 13](#13-versions).
+Status: v0.1 (Core) and v0.2 (Sharing) are implemented. Later sections describe the planned versions in [section 13](#13-versions).
+
+Decisions made while building v0.2:
+
+- `view` links (preview only) move to v0.4, which adds previews. v0.2 has `download`, `edit` and `file_drop` links.
+- New shares show as a count badge on **Shared with me**, not as a notification list.
+- People are picked by exact username; there is no user directory for regular users.
+- Folder links download one file at a time; there is no "download all" zip.
+- An item added to a shared folder belongs to the folder's owner, not to whoever uploaded it, so a folder's contents
+  always live in one drive. `versions.created_by` records who uploaded it.
+- Link downloads always send the whole file (no `Range`). A download counts when it starts, even if the visitor stops
+  it early, so stopping just before the end cannot get around the limit.
+- Links stop working while their owner's account is disabled.
+- When a user is moved to Read-only, nobody can change the files in their drive (they stay readable and shared).
+- Link pages have no "branding" setting.
 
 ---
 
@@ -203,7 +217,7 @@ A link points to one file or one folder.
 | Access | `view` (preview only), `download`, `edit` (folder: upload, rename, delete inside), `file_drop` (folder: upload only; visitors cannot list it) |
 | Expiry | date and time, required. The admin sets a maximum (default 30 days). |
 | Password | optional. The admin can make it required. Stored as argon2id. |
-| Download limit | optional N. Each completed full download counts once. |
+| Download limit | optional N. Each download counts once when it starts. |
 
 Lifecycle:
 
@@ -345,7 +359,7 @@ POST   /items/{id}/shrink     {level}
 GET    /jobs/{id}
 /admin/users · /admin/access · /admin/links (approve/reject) · /admin/audit
 /admin/jobs · /admin/settings · /admin/overview
-/s/{token} (public page) · /s/{token}/api/… (public, link-scoped)
+/s/{token} (public page) · /api/v1/s/{token}/… (public, link-scoped)
 /dav/…  WebDAV (Basic auth with app password, TLS only)
 GET    /healthz
 ```

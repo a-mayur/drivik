@@ -1,3 +1,4 @@
+mod access;
 mod admin;
 mod app;
 mod audit;
@@ -8,7 +9,9 @@ mod db;
 mod error;
 mod items;
 mod jobs;
+mod links;
 mod setup;
+mod shares;
 mod storage;
 mod tls;
 mod uploads;
@@ -23,7 +26,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
 use axum::middleware::{from_fn, from_fn_with_state};
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{delete, get, patch, post, put};
 
 use app::{App, AppState, Settings};
 use config::Config;
@@ -72,7 +75,7 @@ async fn run() -> Result<(), String> {
     let db = db::connect(&config.database_url).await?;
     db::check_master_key(&db, &master, &storage).await?;
     let settings: Settings = sqlx::query_as(
-        "SELECT trash_days, audit_days, session_idle_hours FROM settings WHERE id = 1",
+        "SELECT trash_days, audit_days, session_idle_hours, link_max_days, link_password_required FROM settings WHERE id = 1",
     )
     .fetch_one(&db)
     .await
@@ -114,6 +117,7 @@ async fn run() -> Result<(), String> {
         dummy_hash,
         login_attempts: Mutex::new(HashMap::new()),
         busy_uploads: Mutex::new(HashSet::new()),
+        link_attempts: Mutex::new(HashMap::new()),
     });
     tokio::spawn(jobs::run(app.clone()));
 
@@ -142,6 +146,10 @@ fn router(app: AppState) -> Router {
             "/settings",
             get(admin::get_settings).put(admin::put_settings),
         )
+        .route("/access", get(shares::admin_access))
+        .route("/links", get(links::admin_links))
+        .route("/links/{id}/approve", post(links::approve_link))
+        .route("/links/{id}/reject", post(links::reject_link))
         .route("/audit", get(admin::audit_list))
         .route("/audit.csv", get(admin::audit_csv))
         .route_layer(from_fn(auth::require_admin));
@@ -166,6 +174,22 @@ fn router(app: AppState) -> Router {
         .route("/trash", get(items::list_trash))
         .route("/trash/empty", post(items::empty_trash))
         .route("/search", get(items::search))
+        .route("/users/lookup", get(shares::lookup_user))
+        .route("/shared", get(shares::shared_with_me))
+        .route("/shared/unseen", get(shares::shared_unseen))
+        .route("/items/{id}/shares", get(shares::list_shares))
+        .route(
+            "/items/{id}/shares/{user_id}",
+            put(shares::put_share).delete(shares::delete_share),
+        )
+        .route(
+            "/items/{id}/links",
+            get(links::list_item_links).post(links::request_link),
+        )
+        .route(
+            "/links/{id}",
+            patch(links::update_link).delete(links::revoke_link),
+        )
         .route("/uploads", post(uploads::create))
         .route(
             "/uploads/{id}",
@@ -178,9 +202,30 @@ fn router(app: AppState) -> Router {
         .nest("/admin", admin)
         .route_layer(from_fn_with_state(app.clone(), auth::require_user));
 
+    let public = Router::new()
+        .route("/s/{token}", get(links::public_info))
+        .route("/s/{token}/unlock", post(links::unlock))
+        .route("/s/{token}/folders/{id}/children", get(links::public_list))
+        .route("/s/{token}/items/{id}/content", get(links::public_download))
+        .route("/s/{token}/items/{id}/rename", post(links::public_rename))
+        .route("/s/{token}/items/{id}/trash", post(links::public_trash))
+        .route("/s/{token}/uploads", post(links::public_upload_create))
+        .route(
+            "/s/{token}/uploads/{id}",
+            get(links::public_upload_status)
+                .put(links::public_upload_append)
+                .delete(links::public_upload_cancel)
+                .layer(DefaultBodyLimit::disable()),
+        )
+        .route(
+            "/s/{token}/uploads/{id}/complete",
+            post(links::public_upload_complete),
+        );
+
     let api = Router::new()
         .route("/setup", get(setup::status).post(setup::create_admin))
         .route("/auth/login", post(auth::login))
+        .merge(public)
         .merge(user)
         .layer(from_fn(auth::csrf));
 

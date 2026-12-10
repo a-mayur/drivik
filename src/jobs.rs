@@ -70,6 +70,11 @@ async fn cleanup(app: &AppState) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?;
 
+    sqlx::query("DELETE FROM link_unlocks WHERE expires_at < now()")
+        .execute(&app.db)
+        .await
+        .map_err(|e| e.to_string())?;
+
     let mut tx = app.db.begin().await.map_err(|e| e.to_string())?;
     sqlx::query("SELECT set_config('drivik.audit_purge', 'on', true)")
         .execute(&mut *tx)

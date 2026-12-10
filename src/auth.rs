@@ -146,7 +146,7 @@ pub fn check_role(role: &str) -> AppResult<()> {
     }
 }
 
-fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+pub fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers
         .get_all(COOKIE)
         .iter()
@@ -294,23 +294,23 @@ struct LoginRow {
     locked_until: Option<DateTime<Utc>>,
 }
 
-type Attempts = std::sync::Mutex<std::collections::HashMap<String, (u32, Instant)>>;
+pub type Attempts = std::sync::Mutex<std::collections::HashMap<String, (u32, Instant)>>;
 
 /// Counts an attempt before the password is checked, so parallel guesses can't slip past the limit.
-fn ip_take(attempts: &Attempts, ip: &str) -> bool {
+pub fn take_attempt(attempts: &Attempts, key: &str, max: u32) -> bool {
     let mut map = attempts.lock().expect("login lock poisoned");
     map.retain(|_, (_, since)| since.elapsed() < IP_WINDOW);
-    let entry = map.entry(ip.to_string()).or_insert((0, Instant::now()));
-    if entry.0 >= IP_MAX_FAILURES {
+    let entry = map.entry(key.to_string()).or_insert((0, Instant::now()));
+    if entry.0 >= max {
         return false;
     }
     entry.0 += 1;
     true
 }
 
-fn ip_succeeded(attempts: &Attempts, ip: &str) {
+pub fn undo_attempt(attempts: &Attempts, key: &str) {
     let mut map = attempts.lock().expect("login lock poisoned");
-    if let Some(entry) = map.get_mut(ip) {
+    if let Some(entry) = map.get_mut(key) {
         entry.0 = entry.0.saturating_sub(1);
     }
 }
@@ -322,7 +322,7 @@ pub async fn login(
 ) -> AppResult<Response> {
     let ip = client.ip.clone().unwrap_or_default();
     let username = body.username.trim().to_lowercase();
-    if !ip_take(&app.login_attempts, &ip) {
+    if !take_attempt(&app.login_attempts, &ip, IP_MAX_FAILURES) {
         audit::record(
             &app.db,
             Actor::Named(&username),
@@ -436,7 +436,7 @@ pub async fn login(
             "This account is disabled. Ask your admin.",
         ));
     }
-    ip_succeeded(&app.login_attempts, &ip);
+    undo_attempt(&app.login_attempts, &ip);
     sqlx::query("UPDATE users SET failed_logins = 0, locked_until = NULL, last_active = now() WHERE id = $1").bind(row.id).execute(&app.db).await?;
     let token = random_token();
     sqlx::query("INSERT INTO sessions (id, token_hash, user_id, ip, user_agent) VALUES ($1, $2, $3, $4, $5)")
@@ -706,11 +706,11 @@ mod tests {
     fn ip_limit_counts_attempts_before_checking() {
         let attempts = Attempts::default();
         for _ in 0..IP_MAX_FAILURES {
-            assert!(ip_take(&attempts, "10.0.0.9"));
+            assert!(take_attempt(&attempts, "10.0.0.9", IP_MAX_FAILURES));
         }
-        assert!(!ip_take(&attempts, "10.0.0.9"));
-        ip_succeeded(&attempts, "10.0.0.9");
-        assert!(ip_take(&attempts, "10.0.0.9"));
-        assert!(ip_take(&attempts, "10.0.0.10"));
+        assert!(!take_attempt(&attempts, "10.0.0.9", IP_MAX_FAILURES));
+        undo_attempt(&attempts, "10.0.0.9");
+        assert!(take_attempt(&attempts, "10.0.0.9", IP_MAX_FAILURES));
+        assert!(take_attempt(&attempts, "10.0.0.10", IP_MAX_FAILURES));
     }
 }

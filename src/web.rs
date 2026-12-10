@@ -35,12 +35,15 @@ pub async fn static_file(req: Request) -> Response {
         "/fonts/roboto-400.woff2" => asset(ROBOTO_400, "font/woff2", LONG),
         "/fonts/roboto-500.woff2" => asset(ROBOTO_500, "font/woff2", LONG),
         p if p.starts_with("/api/") => StatusCode::NOT_FOUND.into_response(),
+        p if p.starts_with("/s/") => asset(INDEX_HTML, "text/html; charset=utf-8", "no-store"),
         _ => asset(INDEX_HTML, "text/html; charset=utf-8", REVALIDATE),
     }
 }
 
 pub async fn security_headers(req: Request, next: Next) -> Response {
-    let is_api = req.uri().path().starts_with("/api/");
+    let path = req.uri().path();
+    let is_api = path.starts_with("/api/");
+    let is_link = path.starts_with("/s/") || path.starts_with("/api/v1/s/");
     let mut response = next.run(req).await;
     let h = response.headers_mut();
     let set = |h: &mut axum::http::HeaderMap, name: &'static str, value: &'static str| {
@@ -61,6 +64,9 @@ pub async fn security_headers(req: Request, next: Next) -> Response {
         "camera=(), microphone=(), geolocation=(), interest-cohort=()",
     );
     set(h, "strict-transport-security", "max-age=31536000");
+    if is_link {
+        set(h, "x-robots-tag", "noindex, nofollow");
+    }
     if is_api && !h.contains_key(CACHE_CONTROL) {
         set(h, "cache-control", "no-store");
     }

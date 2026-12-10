@@ -21,7 +21,7 @@ for (const [name, size] of [
   ['Lake sunrise.jpg', 2_400_000], ['Family dinner.jpg', 1_800_000], ['Harbor at dusk.png', 3_100_000],
   ['Road trip.mp4', 25_000_000], ['Tax return 2025.pdf', 420_000], ['Lease agreement.pdf', 310_000],
   ['Budget 2026.xlsx', 88_000], ['Meeting notes.docx', 54_000], ['Site backup.tar.gz', 12_500_000],
-  ['Morning playlist.mp3', 6_200_000], ['deploy.sh', 2_300], ['Recipes.md', 9_100], ['big-video.mkv', 200_000_000],
+  ['Morning playlist.mp3', 6_200_000], ['deploy.sh', 2_300], ['Recipes.md', 9_100], ['Shared plan.txt', 4_000], ['big-video.mkv', 200_000_000],
 ]) {
   fs.writeFileSync(path.join(F, name), crypto.randomBytes(size));
 }
@@ -298,6 +298,7 @@ async function newContext(browser) {
   await apiCall(p2, 'POST', '/folders', { parent_id: null, name: 'Client work' });
   await apiCall(p2, 'POST', '/folders', { parent_id: null, name: 'Private' });
   await p2.goto(BASE + '/drive');
+  await p2.waitForSelector('.folder:has-text("Client work")');
   await p2.setInputFiles('#pick-files', ['Meeting notes.docx', 'Budget 2026.xlsx', 'Family dinner.jpg'].map((f) => path.join(F, f)));
   await waitUploads(p2);
 
@@ -313,9 +314,145 @@ async function newContext(browser) {
   await p3.fill('#np', 'sam read only pass 7');
   await p3.fill('#np2', 'sam read only pass 7');
   await p3.click('button:has-text("Change password")');
-  await p3.waitForSelector('text=read-only');
+  await p3.waitForSelector('text=Nothing shared with you yet');
+  check(true, 'read-only user lands on Shared with me');
   const roWrite = await apiCall(p3, 'POST', '/folders', { parent_id: null, name: 'nope' });
   check(roWrite.status === 403, 'read-only user cannot create folders');
+
+  // Sharing between users
+  const adminId = (await apiCall(page, 'GET', '/me')).body.id;
+  const inDays = (n) => new Date(Date.now() + n * 86400000).toISOString();
+  await page.goto(BASE + '/drive');
+  await page.click('.folder:has-text("Documents") button[aria-label^="More actions"]');
+  await page.getByRole('menuitem', { name: 'Share', exact: true }).click();
+  await page.fill('.dialog input[name="username"]', 'priya');
+  await page.selectOption('.dialog select[name="role"]', 'editor');
+  await page.getByRole('button', { name: 'Share', exact: true }).click();
+  await page.waitForSelector('.dialog .setting:has-text("Priya Shah")');
+  check(true, 'share a folder with a user');
+  await shot(page, '24-share-dialog');
+  await page.click('.dialog button:has-text("Done")');
+
+  await p2.goto(BASE + '/drive');
+  await p2.waitForSelector('.rail .badge');
+  check(true, 'new share shows a badge');
+  await p2.click('.rail a[href="/shared"]');
+  await p2.waitForSelector('td:has-text("Documents")');
+  check(!(await p2.$('.rail .badge')), 'opening Shared clears the badge');
+  await shot(p2, '25-shared-with-me');
+  await p2.click('tr:has-text("Documents")');
+  await p2.waitForSelector('.crumbs a:has-text("Shared with me")');
+  const shared = await apiCall(p2, 'GET', `/folders/${docs.id}/children`);
+  check(shared.body.role === 'editor' && shared.body.path.length === 1 && !shared.body.admin_view, 'editor opens the folder, path starts at the shared folder');
+  const ownerRoot = await apiCall(p2, 'GET', `/folders/root/children?owner=${adminId}`);
+  check(ownerRoot.status === 404, "editor still cannot list the owner's drive");
+  await p2.setInputFiles('#pick-files', [path.join(F, 'Shared plan.txt')]);
+  await waitUploads(p2);
+  const docsNow = await apiCall(page, 'GET', `/folders/${docs.id}/children`);
+  const plan = docsNow.body.items.find((i) => i.name === 'Shared plan.txt');
+  check(plan && plan.owner_id === adminId, "editor's upload belongs to the folder owner");
+  const found = await apiCall(p2, 'GET', '/search?q=shared%20plan');
+  check(found.body.some((i) => i.id === plan.id), 'search includes shared items');
+  const moveOut = await apiCall(page, 'POST', `/items/${plan.id}/move`, { parent_id: null });
+  check(moveOut.status === 409 && moveOut.body.code === 'SHARING_CHANGES', 'moving out of a shared folder asks first');
+  const samUser = await apiCall(page, 'GET', '/users/lookup?username=sam');
+  await apiCall(page, 'PUT', `/items/${docs.id}/shares/${samUser.body.id}`, { role: 'editor' });
+  const samList = await apiCall(p3, 'GET', `/folders/${docs.id}/children`);
+  const samWrite = await apiCall(p3, 'POST', '/folders', { parent_id: docs.id, name: 'nope' });
+  check(samList.body.role === 'viewer' && samWrite.status === 403, 'read-only user given editor only views');
+  const noUser = await apiCall(p2, 'GET', '/users/lookup?username=nobody');
+  check(noUser.status === 404, 'unknown usernames are not found');
+
+  // Share links
+  await p2.goto(BASE + `/drive/${docs.id}`);
+  await p2.click('.card:has-text("Shared plan.txt") button[aria-label^="More actions"]');
+  await p2.getByRole('menuitem', { name: 'Share', exact: true }).click();
+  await p2.click('.dialog button:has-text("Request a link")');
+  await p2.fill('#lp', 'link password 123');
+  await p2.fill('#lm', '1');
+  await p2.fill('#lr', 'Send to the accountant');
+  await shot(p2, '26-request-link');
+  await p2.click('.dialog button:has-text("Send for approval")');
+  await p2.waitForSelector('.dialog .tag:has-text("pending")');
+  const pending = (await apiCall(p2, 'GET', `/items/${plan.id}/links`)).body[0];
+  check(pending.status === 'pending' && !pending.token, 'a requested link waits for approval and has no URL');
+  await p2.click('.dialog button:has-text("Done")');
+
+  await page.goto(BASE + '/admin/links');
+  await page.waitForSelector('.card-block:has-text("Send to the accountant")');
+  await shot(page, '27-link-approval');
+  await page.click('.card-block button:has-text("Approve")');
+  await page.waitForSelector('text=No links here.');
+  const approved = (await apiCall(p2, 'GET', `/items/${plan.id}/links`)).body[0];
+  check(approved.status === 'active' && approved.token, 'an approved link gets its URL');
+
+  const visitorCtx = await newContext(browser);
+  const v = await visitorCtx.newPage();
+  watch(v, 'visitor');
+  const pageResp = await v.goto(`${BASE}/s/${approved.token}`);
+  check(pageResp.headers()['x-robots-tag'] === 'noindex, nofollow' && pageResp.headers()['cache-control'] === 'no-store', 'link page is not indexed or cached');
+  await v.waitForSelector('text=This link is protected');
+  await v.fill('#lpw', 'wrong password here');
+  await v.click('button:has-text("Open")');
+  await v.waitForSelector('.error-text');
+  check(true, 'wrong link password is refused');
+  await v.fill('#lpw', 'link password 123');
+  await v.click('button:has-text("Open")');
+  await v.waitForSelector('h2:has-text("Shared plan.txt")');
+  await shot(v, '28-public-link');
+  const [dl] = await Promise.all([v.waitForEvent('download'), v.click('a:has-text("Download")')]);
+  const got = crypto.createHash('sha256').update(fs.readFileSync(await dl.path())).digest('hex');
+  check(got === hash('Shared plan.txt'), 'visitor downloads the exact file');
+  const status = (u) => v.evaluate(async (url) => (await fetch(url)).status, u);
+  check((await status(`/api/v1/s/${approved.token}/items/${plan.id}/content`)) === 404, 'the download limit stops a second download');
+
+  const drop = await apiCall(page, 'POST', `/items/${docs.id}/links`, { access: 'file_drop', expires_at: inDays(3), reason: 'Collect receipts' });
+  check(drop.status === 201, 'admin requests a file drop link');
+  const ok = await apiCall(page, 'POST', `/admin/links/${drop.body.id}/approve`, { revision: drop.body.revision });
+  check(ok.body.self_approved === true, 'admin self-approval is recorded');
+  await v.goto(`${BASE}/s/${ok.body.token}`);
+  await v.waitForSelector('text=Send files to');
+  await v.setInputFiles('#link-files', [path.join(F, 'deploy.sh')]);
+  await waitUploads(v);
+  const docsAfterDrop = await apiCall(page, 'GET', `/folders/${docs.id}/children`);
+  check(docsAfterDrop.body.items.some((i) => i.name.startsWith('deploy')), 'file drop upload lands in the folder');
+  check((await status(`/api/v1/s/${ok.body.token}/folders/${docs.id}/children`)) === 403, 'file drop visitors cannot list the folder');
+  await apiCall(page, 'PATCH', `/links/${drop.body.id}`, { access: 'file_drop', expires_at: inDays(5), reason: 'Collect receipts until Friday' });
+  check((await status(`/api/v1/s/${ok.body.token}`)) === 404, 'a changed link stops until approved again');
+  const stale = await apiCall(page, 'POST', `/admin/links/${drop.body.id}/approve`, { revision: drop.body.revision });
+  check(stale.status === 409, 'approving an outdated request is refused');
+  await apiCall(page, 'DELETE', `/links/${drop.body.id}`);
+  const revoked = (await apiCall(page, 'GET', `/items/${docs.id}/links`)).body.find((l) => l.id === drop.body.id);
+  check(revoked.status === 'revoked', 'turn off a link');
+
+  // A link reaches only its own folder, and only with its own access
+  const dlink = await apiCall(page, 'POST', `/items/${docs.id}/links`, { access: 'download', expires_at: inDays(2), reason: 'Boundary check' });
+  const t = (await apiCall(page, 'POST', `/admin/links/${dlink.body.id}/approve`, { revision: dlink.body.revision })).body.token;
+  const adminRoot = (await apiCall(page, 'GET', '/folders/root/children')).body.items;
+  const outsideFile = adminRoot.find((i) => i.kind === 'file');
+  const outsideFolder = adminRoot.find((i) => i.kind === 'folder' && i.id !== docs.id);
+  check((await status(`/api/v1/s/${t}/items/${outsideFile.id}/content`)) === 404
+    && (await status(`/api/v1/s/${t}/folders/${outsideFolder.id}/children`)) === 404, 'a link cannot reach items outside its folder');
+  const dlRename = await v.evaluate(async (url) => (await fetch(url, { method: 'POST', headers: { 'X-Drivik': '1', 'Content-Type': 'application/json' }, body: '{"name":"x.txt"}' })).status,
+    `/api/v1/s/${t}/items/${plan.id}/rename`);
+  check(dlRename === 403, 'a download link cannot rename');
+  await apiCall(page, 'DELETE', `/links/${dlink.body.id}`);
+
+  // Moving a user to Read-only freezes their files
+  const priyaId = (await apiCall(page, 'GET', '/users/lookup?username=priya')).body.id;
+  const clientWork = (await apiCall(p2, 'GET', '/folders/root/children')).body.items.find((i) => i.name === 'Client work');
+  await apiCall(page, 'PATCH', `/admin/users/${priyaId}`, { role: 'readonly' });
+  const ownRename = await apiCall(p2, 'POST', `/items/${clientWork.id}/rename`, { name: 'Renamed' });
+  const adminRename = await apiCall(page, 'POST', `/items/${clientWork.id}/rename`, { name: 'Renamed' });
+  await apiCall(page, 'PATCH', `/admin/users/${priyaId}`, { role: 'user' });
+  check(ownRename.status === 403 && adminRename.status === 403, "nobody can change a read-only user's files");
+
+  await page.goto(BASE + '/admin/access');
+  await page.waitForSelector('td:has-text("Documents")');
+  await shot(page, '29-admin-access');
+  const shareAudit = await apiCall(page, 'GET', '/admin/audit?action=link.&limit=50');
+  const actions = shareAudit.body.map((a) => a.action);
+  check(['link.request', 'link.approve', 'link.download', 'link.password', 'link.update', 'link.revoke'].every((a) => actions.includes(a)), 'link activity is in the audit log');
 
   await page.goto(BASE + '/admin/users');
   await page.waitForSelector('td:has-text("priya")');
@@ -374,4 +511,8 @@ async function newContext(browser) {
     console.error(e);
     process.exitCode = 1;
   })
-  .finally(() => fs.rmSync(F, { recursive: true, force: true }));
+  .finally(() => {
+    fs.rmSync(F, { recursive: true, force: true });
+    // An open browser would keep the process alive after a failure.
+    process.exit();
+  });

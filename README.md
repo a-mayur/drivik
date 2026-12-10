@@ -25,8 +25,9 @@ do, and records everything that happens. Files are encrypted on disk, and the se
 It runs as a single container next to PostgreSQL, works on a plain Docker host or on Unraid, and is built for
 around ten users and terabytes of data on modest hardware.
 
-> **Status: v0.1 (Core).** Sharing, share links, file shrinking, WebDAV and version history are on the
-> [roadmap](#roadmap). v0.1 is password-only, so keep it on your LAN or behind a VPN. See [Security](#security).
+> **Status: v0.2 (Sharing).** File shrinking, previews, WebDAV and version history are on the
+> [roadmap](#roadmap). Sign-in is password-only, so keep Drivik on your LAN or behind a VPN, and expose only share
+> links to the internet if you need them. See [Security](#security).
 
 ---
 
@@ -67,15 +68,31 @@ around ten users and terabytes of data on modest hardware.
 - Trash with restore. Restoring a folder brings back everything inside it. Trash empties itself after a set number of days.
 - See and sign out your other signed-in devices. Change your own password.
 
+**Sharing**
+
+- Share a file or folder with another user as **viewer** (open and download) or **editor** (also add, rename, move,
+  delete and share). Sharing a folder shares everything inside it.
+- You pick people by their exact username, so nobody can browse a list of every account.
+- **Shared with me** lists what others shared with you, with a badge for new shares.
+- **Share links** for people without an account: download, edit (upload, rename and delete inside a folder) or file
+  drop (upload only, the folder's contents stay hidden). Every link has an expiry, and can have a password and a
+  download limit.
+- **Every link needs admin approval** before it works, including links an admin asks for. Changing a link sends it
+  for approval again.
+
 **Admin portal**
 
 - Overview: disk space, stored data, users, uploads in progress, and security status.
 - Users: add, edit, disable, reset password (a temporary password the user must change), see and end sessions.
-- Three roles: **Admin** (everything), **User** (own drive), **Read-only** (browse and download only).
+- Three roles: **Admin** (everything), **User** (own drive and sharing), **Read-only** (only what is shared with them,
+  view and download).
 - Open any user's drive. Every folder an admin opens and every file an admin downloads there is written to the audit log.
 - Audit log: sign-ins, failed sign-ins, lockouts, uploads, downloads, moves, deletes, admin actions and settings changes.
   Filter by person, action, result and date, and export to CSV.
-- Settings: trash retention, audit retention and idle sign-out time.
+- Access: everything shared between users, with a button to manage each share, and new shared folders.
+- Links: the approval queue (with the path, the reason and how many files a link exposes), active links and history.
+- Settings: trash retention, audit retention, idle sign-out time, the longest link expiry and whether links need a
+  password.
 
 **Privacy and security**
 
@@ -108,6 +125,9 @@ around ten users and terabytes of data on modest hardware.
 | ![Add user](docs/screenshots/15-add-user.png) **Add a user** | ![Temporary password](docs/screenshots/16-temp-password.png) **A temporary password, shown once** |
 | ![First sign-in](docs/screenshots/17-first-sign-in.png) **New users choose their own password** | ![Admin viewing a drive](docs/screenshots/19-admin-views-drive.png) **Admins can open any drive, and it is audited** |
 | ![Audit log](docs/screenshots/21-audit-log.png) **Audit log with filters and CSV export** | ![Settings](docs/screenshots/22-settings.png) **Retention and session settings** |
+| ![Share dialog](docs/screenshots/24-share-dialog.png) **Share with people, see links** | ![Shared with me](docs/screenshots/25-shared-with-me.png) **Shared with me** |
+| ![Request a link](docs/screenshots/26-request-link.png) **Ask for a share link** | ![Link approval](docs/screenshots/27-link-approval.png) **Admins approve every link** |
+| ![Public link](docs/screenshots/28-public-link.png) **What a visitor sees** | ![Access](docs/screenshots/29-admin-access.png) **Everything shared, in one place** |
 
 ## How it works
 
@@ -294,16 +314,59 @@ Open **Admin**, then **Users**.
 - **Disable**: blocks sign-in and ends all sessions. Files are kept. **Enable** reverses it.
 - **Open drive**: browse the person's files as an admin. This is recorded in the audit log as `admin.access`.
 
-| Role | Own drive | Other drives | Admin portal |
-|---|---|---|---|
-| Admin | read and write | read and write (audited) | yes |
-| User | read and write | no | no |
-| Read-only | browse and download | no | no |
+| Role | Own drive | Shared with them | Other drives | Share and ask for links | Admin portal |
+|---|---|---|---|---|---|
+| Admin | read and write | as shared | read and write (audited) | yes | yes |
+| User | read and write | as shared | no | yes, on items they own or edit | no |
+| Read-only | none | view and download only | no | no | no |
 
 Drivik will not let you disable, or remove the Admin role from, the last active admin.
 
-In v0.1 there is no sharing yet, so a Read-only user sees only their own drive. The role becomes useful with shared
-folders in v0.2.
+## Sharing
+
+**With people.** Open a file or folder's menu, choose **Share**, type the person's exact username and pick
+**Viewer** or **Editor**. They see it under **Shared** in the side bar. Owners and editors can change or remove access;
+access that comes from a parent folder is shown, and is changed on that folder.
+
+- A file added to a shared folder belongs to the folder's owner, whoever uploaded it.
+- Moving an item out of a shared folder removes the access that came from that folder. Drivik asks first.
+- When you move a user to Read-only, their files stay readable and shared, but nobody can change them.
+- A Read-only user given **Editor** can still only view and download.
+
+**With a link.** In the same dialog, choose **Request a link**:
+
+| Access | Visitors can | For |
+|---|---|---|
+| Download | open and download | files and folders |
+| Edit | download, upload, rename and delete inside | folders |
+| File drop | upload only; they cannot see what is in the folder | folders |
+
+Each link has an expiry (at most 30 days unless the admin changes it), an optional password and an optional download
+limit. A download counts when it starts, even if the visitor stops it, and link downloads always send the whole file. Visitors' uploads never
+replace existing files; a clash gets a numbered name. Deleting through an edit link moves items to the owner's trash.
+
+**Approval.** A new link waits under **Admin → Links** until an admin approves or rejects it. The queue shows the
+path, who asked and why, the settings and how many files the link exposes. Any change to a link sends it back to the
+queue. The owner, an editor or an admin can turn a link off at any time, and links stop while their owner's account
+is disabled. Every link view, download, upload and wrong password is in the audit log.
+
+**Reaching links from the internet.** Share links are the one part of Drivik meant for people outside your network.
+If you publish them, put a reverse proxy in front that forwards only the link page, its API and the web app's files,
+and nothing else. For nginx:
+
+```nginx
+location ~ ^/(s/|api/v1/s/|app\.js$|app\.css$|favicon\.svg$|fonts/) {
+    proxy_pass https://drivik:8443;
+    proxy_set_header Host $host;
+    proxy_ssl_verify off;
+    client_max_body_size 0;
+    proxy_request_buffering off;
+    proxy_buffering off;
+}
+location / { return 404; }
+```
+
+With this in place, the sign-in page and the rest of the API stay unreachable from outside.
 
 ## Configuration
 
@@ -323,7 +386,7 @@ Compose-only variables in `.env`:
 
 | Variable | Default | Description |
 |---|---|---|
-| `DRIVIK_VERSION` | `latest` | Image tag, for example `0.1.0`. |
+| `DRIVIK_VERSION` | `latest` | Image tag, for example `0.2.0`. |
 | `DRIVIK_PORT` | `8443` | Port on the host. |
 | `DRIVIK_UID`, `DRIVIK_GID` | `1000` | User and group Drivik runs as. They must own the files and config folders. |
 | `DRIVIK_FILES_PATH` | `./drivik-data/files` | Host folder for `/data`. |
@@ -407,12 +470,15 @@ docker compose pull && docker compose up -d
 ```
 
 On Unraid, click **Check for Updates** on the Docker tab, then **Apply Update**. Database changes run automatically on
-start. To stay on one version, set `DRIVIK_VERSION` (Compose) or the image tag (Unraid) to a release such as `0.1.0`.
+start. To stay on one version, set `DRIVIK_VERSION` (Compose) or the image tag (Unraid) to a release such as `0.2.0`.
 
 ## Security
 
-- **Keep Drivik off the open internet in v0.1.** Sign-in is password-only; two-factor sign-in comes in a later
+- **Keep Drivik off the open internet.** Sign-in is password-only; two-factor sign-in comes in a later
   version. Use it on your LAN, or reach it over a VPN such as WireGuard or Tailscale. Do not forward port 8443.
+  To publish share links, expose only the link paths, as shown in [Sharing](#sharing).
+- **Share links are public.** Anyone with an active link's URL can use it until it expires. Use passwords for
+  anything sensitive, keep expiry short, and turn links off when they are no longer needed.
 - **Admins can read every file.** Give the Admin role to as few people as possible and use long, unique passwords.
   Every time an admin opens another person's drive, it is written to the audit log.
 - **Names are not encrypted.** File and folder names, sizes and dates are stored in plain text in PostgreSQL.
@@ -498,11 +564,11 @@ Releases are built only when a version tag is pushed. Nothing runs on ordinary p
 2. Tag and push:
 
    ```bash
-   git tag -a v0.1.0 -m "Drivik v0.1.0"
+   git tag -a v0.2.0 -m "Drivik v0.2.0"
    ```
 
    ```bash
-   git push origin v0.1.0
+   git push origin v0.2.0
    ```
 
 The [Release workflow](.github/workflows/release.yml) then:
@@ -545,7 +611,12 @@ cookie set by `POST /api/v1/auth/login`.
 | `GET /api/v1/trash`, `POST /api/v1/trash/empty` | Trash |
 | `GET /api/v1/search?q=` | Filename search |
 | `POST /api/v1/uploads`, `PUT /api/v1/uploads/{id}` (header `Upload-Offset`), `POST /api/v1/uploads/{id}/complete` | Resumable upload |
-| `/api/v1/admin/...` | Overview, users, sessions, settings, audit log and `audit.csv` (admins only) |
+| `GET /api/v1/users/lookup?username=` | Find one active user by exact username |
+| `GET /api/v1/items/{id}/shares`, `PUT` and `DELETE /api/v1/items/{id}/shares/{user_id}` | People with access |
+| `GET /api/v1/shared`, `GET /api/v1/shared/unseen` | Shared with me, and the count of new shares |
+| `GET` and `POST /api/v1/items/{id}/links`, `PATCH` and `DELETE /api/v1/links/{id}` | Request, change and turn off links |
+| `/api/v1/s/{token}/...` | The public link API used by the link page (no account) |
+| `/api/v1/admin/...` | Overview, users, sessions, access, link approvals, settings, audit log and `audit.csv` (admins only) |
 | `GET /healthz` | Liveness check |
 
 ## Troubleshooting
@@ -566,10 +637,10 @@ cookie set by `POST /api/v1/auth/login`.
 
 | Version | Adds |
 |---|---|
-| **v0.1 Core** | Setup, sign-in, roles, users, folders, resumable uploads, downloads, encryption at rest, trash, search, audit log, TLS, Docker, Unraid. **(this release)** |
-| v0.2 Sharing | Share files and folders with other users (viewer or editor). Public links with expiry, password and download limits, each approved by an admin. |
+| v0.1 Core | Setup, sign-in, roles, users, folders, resumable uploads, downloads, encryption at rest, trash, search, audit log, TLS, Docker, Unraid. |
+| **v0.2 Sharing** | Share files and folders with other users (viewer or editor). Public links with expiry, password and download limits, each approved by an admin. **(this release)** |
 | v0.3 Shrink | Optional, per-folder shrinking of photos, videos and documents after upload. |
-| v0.4 Browse | Previews, thumbnails, recent and starred files. |
+| v0.4 Browse | Previews, thumbnails, recent and starred files, and preview-only share links. |
 | v0.5 WebDAV | Mount your drive on desktop and phone, with per-device app passwords. |
 | v0.6 History | File versions and restore. |
 | v1.0 Hardening | Two-factor sign-in, external security review, stable API. |

@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
+use crate::access::{Access, Role, access};
 use crate::app::AppState;
 use crate::audit::{self, Actor, Client, Outcome};
 use crate::auth::{Session, User};
@@ -46,8 +47,8 @@ impl Item {
 
 #[derive(Serialize, sqlx::FromRow)]
 pub struct Crumb {
-    id: Uuid,
-    name: String,
+    pub id: Uuid,
+    pub name: String,
 }
 
 #[derive(Serialize)]
@@ -90,20 +91,23 @@ pub async fn get_item(app: &AppState, id: Uuid) -> AppResult<Item> {
         .ok_or_else(AppError::not_found)
 }
 
-async fn readable_item(app: &AppState, user: &User, id: Uuid) -> AppResult<Item> {
+pub async fn readable_item(app: &AppState, user: &User, id: Uuid) -> AppResult<(Item, Access)> {
     let item = get_item(app, id).await?;
-    if !can_read(user, item.owner_id) {
-        return Err(AppError::not_found());
+    let found = access(app, user, item.id, item.owner_id).await?;
+    let found = found.ok_or_else(AppError::not_found)?;
+    Ok((item, found))
+}
+
+async fn item_with_role(app: &AppState, user: &User, id: Uuid, needed: Role) -> AppResult<Item> {
+    let (item, found) = readable_item(app, user, id).await?;
+    if found.role < needed {
+        return Err(AppError::forbidden());
     }
     Ok(item)
 }
 
-async fn writable_item(app: &AppState, user: &User, id: Uuid) -> AppResult<Item> {
-    let item = readable_item(app, user, id).await?;
-    if !can_write(user, item.owner_id) {
-        return Err(AppError::forbidden());
-    }
-    Ok(item)
+pub async fn writable_item(app: &AppState, user: &User, id: Uuid) -> AppResult<Item> {
+    item_with_role(app, user, id, Role::Editor).await
 }
 
 async fn owner(app: &AppState, id: Uuid) -> AppResult<(Owner, String)> {
@@ -157,30 +161,50 @@ pub async fn writable_target(
     }
 }
 
-async fn path_of(app: &AppState, folder: Option<Uuid>) -> AppResult<Vec<Crumb>> {
+/// The folders from the drive root down to `folder`. Someone who only reaches the folder through a grant
+/// sees the path from the highest folder shared with them, not the names of the folders above it.
+async fn path_of(
+    app: &AppState,
+    user: &User,
+    owner_id: Uuid,
+    folder: Option<Uuid>,
+) -> AppResult<Vec<Crumb>> {
     let Some(id) = folder else {
         return Ok(Vec::new());
     };
-    let rows: Vec<Crumb> = sqlx::query_as(
+    let rows: Vec<(Uuid, String, bool)> = sqlx::query_as(
         "WITH RECURSIVE p AS (SELECT id, name, parent_id, 0 AS depth FROM items WHERE id = $1 \
          UNION ALL SELECT i.id, i.name, i.parent_id, p.depth + 1 FROM items i JOIN p ON i.id = p.parent_id) \
-         SELECT id, name FROM p ORDER BY depth DESC",
+         SELECT id, name, EXISTS (SELECT 1 FROM grants g WHERE g.item_id = p.id AND g.user_id = $2) \
+         FROM p ORDER BY depth DESC",
     )
     .bind(id)
+    .bind(user.id)
     .fetch_all(&app.db)
     .await?;
-    Ok(rows)
+    let full_path = user.id == owner_id || user.is_admin();
+    let start = if full_path {
+        0
+    } else {
+        rows.iter().position(|r| r.2).unwrap_or(rows.len())
+    };
+    Ok(rows
+        .into_iter()
+        .skip(start)
+        .map(|(id, name, _)| Crumb { id, name })
+        .collect())
 }
 
 async fn note_admin_access(
     app: &AppState,
     user: &User,
     client: &Client,
+    found: Access,
     owner_id: Uuid,
     what: &str,
     target: &str,
 ) {
-    if user.id != owner_id {
+    if found.admin_override {
         audit::record(
             &app.db,
             Actor::User(user),
@@ -206,6 +230,9 @@ pub struct Listing {
     path: Vec<Crumb>,
     items: Vec<Item>,
     can_write: bool,
+    role: Role,
+    /// The admin sees this only through the admin role, and the visit is in the audit log.
+    admin_view: bool,
 }
 
 pub async fn list(
@@ -216,20 +243,24 @@ pub async fn list(
     Query(q): Query<ListQuery>,
 ) -> AppResult<Json<Listing>> {
     let user = &s.user;
-    let (folder, owner_id) = if id == "root" {
+    let (folder, owner_id, found) = if id == "root" {
         let owner_id = q.owner.unwrap_or(user.id);
         if !can_read(user, owner_id) {
             return Err(AppError::not_found());
         }
-        (None, owner_id)
+        let found = Access {
+            role: Role::Owner,
+            admin_override: owner_id != user.id,
+        };
+        (None, owner_id, found)
     } else {
         let id = Uuid::parse_str(&id).map_err(|_| AppError::not_found())?;
-        let folder = readable_item(&app, user, id).await?;
+        let (folder, found) = readable_item(&app, user, id).await?;
         if !folder.is_folder() || folder.trashed_at.is_some() {
             return Err(AppError::not_found());
         }
         let owner_id = folder.owner_id;
-        (Some(folder), owner_id)
+        (Some(folder), owner_id, found)
     };
     let (owner, role) = owner(&app, owner_id).await?;
     let items: Vec<Item> = sqlx::query_as(&format!(
@@ -240,14 +271,16 @@ pub async fn list(
     .bind(folder.as_ref().map(|f| f.id))
     .fetch_all(&app.db)
     .await?;
-    let path = path_of(&app, folder.as_ref().map(|f| f.id)).await?;
+    let path = path_of(&app, user, owner_id, folder.as_ref().map(|f| f.id)).await?;
     let target = folder.as_ref().map_or_else(
         || format!("{}:/", owner.display_name),
         |f| format!("{}:{}", owner.display_name, f.name),
     );
-    note_admin_access(&app, user, &client, owner_id, "list", &target).await;
+    note_admin_access(&app, user, &client, found, owner_id, "list", &target).await;
     Ok(Json(Listing {
-        can_write: can_write(user, owner_id) && role != "readonly",
+        can_write: found.role >= Role::Editor && user.has_drive() && role != "readonly",
+        role: found.role,
+        admin_view: found.admin_override,
         owner,
         folder,
         path,
@@ -260,7 +293,7 @@ pub async fn item_details(
     Extension(s): Extension<Session>,
     Path(id): Path<Uuid>,
 ) -> AppResult<Json<Item>> {
-    Ok(Json(readable_item(&app, &s.user, id).await?))
+    Ok(Json(readable_item(&app, &s.user, id).await?.0))
 }
 
 #[derive(Deserialize)]
@@ -343,6 +376,28 @@ pub async fn rename(
 #[derive(Deserialize)]
 pub struct Move {
     parent_id: Option<Uuid>,
+    #[serde(default)]
+    confirm: bool,
+}
+
+/// How many people reach `from` through a grant on it or a folder above it, but would not reach `to`.
+async fn people_losing_access(
+    app: &AppState,
+    from: Option<Uuid>,
+    to: Option<Uuid>,
+) -> AppResult<i64> {
+    Ok(sqlx::query_scalar(
+        "WITH RECURSIVE a AS (SELECT id, parent_id FROM items WHERE id = $1 \
+         UNION ALL SELECT i.id, i.parent_id FROM items i JOIN a ON i.id = a.parent_id), \
+         b AS (SELECT id, parent_id FROM items WHERE id = $2 \
+         UNION ALL SELECT i.id, i.parent_id FROM items i JOIN b ON i.id = b.parent_id) \
+         SELECT count(DISTINCT g.user_id) FROM grants g JOIN a ON a.id = g.item_id \
+         WHERE g.user_id NOT IN (SELECT g2.user_id FROM grants g2 JOIN b ON b.id = g2.item_id)",
+    )
+    .bind(from)
+    .bind(to)
+    .fetch_one(&app.db)
+    .await?)
 }
 
 pub async fn move_item(
@@ -366,6 +421,18 @@ pub async fn move_item(
             "OTHER_DRIVE",
             "Items can only be moved within the same drive.",
         ));
+    }
+    if !body.confirm {
+        let losing = people_losing_access(&app, item.parent_id, parent_id).await?;
+        if losing > 0 {
+            return Err(AppError::conflict(
+                "SHARING_CHANGES",
+                format!(
+                    "{losing} {} will lose access to this item, because it leaves a shared folder.",
+                    if losing == 1 { "person" } else { "people" }
+                ),
+            ));
+        }
     }
     let mut tx = app.db.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1::text))")
@@ -421,14 +488,7 @@ pub async fn trash(
             "The item is already in the trash.",
         ));
     }
-    sqlx::query(
-        "WITH RECURSIVE t AS (SELECT id FROM items WHERE id = $1 \
-         UNION ALL SELECT i.id FROM items i JOIN t ON i.parent_id = t.id WHERE i.trashed_at IS NULL) \
-         UPDATE items SET trashed_at = now(), trash_root = $1 WHERE id IN (SELECT id FROM t)",
-    )
-    .bind(id)
-    .execute(&app.db)
-    .await?;
+    trash_tree(&app, id).await?;
     audit::record(
         &app.db,
         Actor::User(&s.user),
@@ -505,6 +565,19 @@ pub async fn restore(
     Ok(Json(get_item(&app, id).await?))
 }
 
+/// Moves an item and everything below it that is not already there to the trash.
+pub async fn trash_tree(app: &AppState, id: Uuid) -> AppResult<()> {
+    sqlx::query(
+        "WITH RECURSIVE t AS (SELECT id FROM items WHERE id = $1 \
+         UNION ALL SELECT i.id FROM items i JOIN t ON i.parent_id = t.id WHERE i.trashed_at IS NULL) \
+         UPDATE items SET trashed_at = now(), trash_root = $1 WHERE id IN (SELECT id FROM t)",
+    )
+    .bind(id)
+    .execute(&app.db)
+    .await?;
+    Ok(())
+}
+
 /// Deletes an item, everything below it and their encrypted files. Returns how many items were removed.
 pub async fn delete_tree(app: &AppState, id: Uuid) -> AppResult<usize> {
     let mut tx = app.db.begin().await?;
@@ -542,7 +615,7 @@ pub async fn delete_forever(
     Extension(s): Extension<Session>,
     Path(id): Path<Uuid>,
 ) -> AppResult<StatusCode> {
-    let item = writable_item(&app, &s.user, id).await?;
+    let item = item_with_role(&app, &s.user, id, Role::Owner).await?;
     if item.trashed_at.is_none() {
         return Err(AppError::bad_request(
             "NOT_IN_TRASH",
@@ -634,10 +707,12 @@ pub async fn search(
         return Ok(Json(Vec::new()));
     }
     let hits: Vec<SearchHit> = sqlx::query_as(
-        "SELECT i.id, i.owner_id, u.display_name AS owner_name, i.parent_id, i.kind, i.name, i.size, i.created_at, i.updated_at, \
+        "WITH RECURSIVE shared AS (SELECT item_id AS id FROM grants WHERE user_id = $1 \
+         UNION SELECT i.id FROM items i JOIN shared ON i.parent_id = shared.id) \
+         SELECT i.id, i.owner_id, u.display_name AS owner_name, i.parent_id, i.kind, i.name, i.size, i.created_at, i.updated_at, \
          i.trashed_at, p.name AS parent_name FROM items i JOIN users u ON u.id = i.owner_id LEFT JOIN items p ON p.id = i.parent_id \
-         WHERE i.owner_id = $1 AND i.trashed_at IS NULL AND lower(i.name) LIKE $2 ESCAPE '\\' \
-         ORDER BY i.kind DESC, lower(i.name) LIMIT 200",
+         WHERE (i.owner_id = $1 OR i.id IN (SELECT id FROM shared)) AND i.trashed_at IS NULL \
+         AND lower(i.name) LIKE $2 ESCAPE '\\' ORDER BY i.kind DESC, lower(i.name) LIMIT 200",
     )
     .bind(s.user.id)
     .bind(like_pattern(term))
@@ -703,10 +778,78 @@ pub async fn download(
     Path(id): Path<Uuid>,
     headers: HeaderMap,
 ) -> AppResult<Response> {
-    let item = readable_item(&app, &s.user, id).await?;
+    let (item, found) = readable_item(&app, &s.user, id).await?;
     if item.is_folder() || item.trashed_at.is_some() {
         return Err(AppError::not_found());
     }
+    let file = open_file(&app, id).await?;
+    let range = match parse_range(headers.get(RANGE), file.size) {
+        Ok(r) => r,
+        Err(()) => {
+            let mut response = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+            response.headers_mut().insert(
+                CONTENT_RANGE,
+                HeaderValue::from_str(&format!("bytes */{}", file.size)).expect("ascii"),
+            );
+            return Ok(response);
+        }
+    };
+    if range.is_none_or(|(start, _)| start == 0) {
+        audit::record(
+            &app.db,
+            Actor::User(&s.user),
+            &client,
+            "file.download",
+            &item.name,
+            Outcome::Ok,
+            json!({"id": id, "size": file.size}),
+        )
+        .await;
+        note_admin_access(
+            &app,
+            &s.user,
+            &client,
+            found,
+            item.owner_id,
+            "download",
+            &item.name,
+        )
+        .await;
+    }
+    let (start, end) = range.unwrap_or((0, file.size.saturating_sub(1)));
+    let stream = file.stream(&app, start, end);
+    Ok(file_response(
+        &item.name,
+        file.size,
+        range,
+        Body::from_stream(stream),
+    ))
+}
+
+pub struct OpenFile {
+    pub version_id: Uuid,
+    pub size: u64,
+    key: Arc<crate::crypto::FileKey>,
+}
+
+impl OpenFile {
+    pub fn stream(
+        &self,
+        app: &AppState,
+        start: u64,
+        end: u64,
+    ) -> impl futures_util::Stream<Item = std::io::Result<bytes::Bytes>> + use<> {
+        decrypt_range(
+            app.storage.blob_path(self.version_id),
+            self.key.clone(),
+            self.size,
+            start,
+            end,
+        )
+    }
+}
+
+pub async fn open_file(app: &AppState, id: Uuid) -> AppResult<OpenFile> {
     let row: (Uuid, i64, Vec<u8>, Vec<u8>) = sqlx::query_as(
         "SELECT v.id, v.size, v.dek_wrapped, v.nonce_prefix FROM versions v JOIN items i ON i.current_version_id = v.id WHERE i.id = $1",
     )
@@ -715,73 +858,39 @@ pub async fn download(
     .await?
     .ok_or_else(AppError::not_found)?;
     let (version_id, size, wrapped, prefix) = row;
-    let size = size as u64;
     let key = app
         .master
         .open_file_key(version_id, &wrapped, &prefix)
         .map_err(AppError::internal)?;
-    let range = match parse_range(headers.get(RANGE), size) {
-        Ok(r) => r,
-        Err(()) => {
-            let mut response = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
-            response.headers_mut().insert(
-                CONTENT_RANGE,
-                HeaderValue::from_str(&format!("bytes */{size}")).expect("ascii"),
-            );
-            return Ok(response);
-        }
-    };
-    let (start, end, status) = match range {
-        Some((a, b)) => (a, b, StatusCode::PARTIAL_CONTENT),
-        None => (0, size.saturating_sub(1), StatusCode::OK),
-    };
-    if start == 0 {
-        audit::record(
-            &app.db,
-            Actor::User(&s.user),
-            &client,
-            "file.download",
-            &item.name,
-            Outcome::Ok,
-            json!({"id": id, "size": size}),
-        )
-        .await;
-        note_admin_access(
-            &app,
-            &s.user,
-            &client,
-            item.owner_id,
-            "download",
-            &item.name,
-        )
-        .await;
-    }
+    Ok(OpenFile {
+        version_id,
+        size: size as u64,
+        key: Arc::new(key),
+    })
+}
+
+/// Headers for a file download. `range` is the part being sent, or None for the whole file.
+pub fn file_response(name: &str, size: u64, range: Option<(u64, u64)>, body: Body) -> Response {
+    let (start, end) = range.unwrap_or((0, size.saturating_sub(1)));
     let length = if size == 0 { 0 } else { end - start + 1 };
-    let stream = decrypt_range(
-        app.storage.blob_path(version_id),
-        Arc::new(key),
-        size,
-        start,
-        end,
-    );
-    let mut response = Response::new(Body::from_stream(stream));
-    *response.status_mut() = status;
+    let mut response = Response::new(body);
     let h = response.headers_mut();
     h.insert(
         CONTENT_TYPE,
         HeaderValue::from_static("application/octet-stream"),
     );
-    h.insert(CONTENT_DISPOSITION, content_disposition(&item.name));
+    h.insert(CONTENT_DISPOSITION, content_disposition(name));
     h.insert(CONTENT_LENGTH, HeaderValue::from(length));
     h.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     h.insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
-    if status == StatusCode::PARTIAL_CONTENT {
-        h.insert(
+    if range.is_some() {
+        *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+        response.headers_mut().insert(
             CONTENT_RANGE,
             HeaderValue::from_str(&format!("bytes {start}-{end}/{size}")).expect("ascii"),
         );
     }
-    Ok(response)
+    response
 }
 
 #[cfg(test)]

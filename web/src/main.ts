@@ -26,12 +26,99 @@ interface Item {
   parent_name?: string | null;
 }
 
+type ItemRole = 'viewer' | 'editor' | 'owner';
+
 interface Listing {
   owner: { id: string; display_name: string };
   folder: Item | null;
   path: { id: string; name: string }[];
   items: Item[];
   can_write: boolean;
+  role: ItemRole;
+  admin_view: boolean;
+}
+
+interface SharedItem extends Item {
+  role: 'viewer' | 'editor';
+  shared_by: string | null;
+  shared_at: string;
+}
+
+interface Grant {
+  user_id: string;
+  username: string;
+  display_name: string;
+  role: 'viewer' | 'editor';
+  granted_by: string | null;
+  created_at: string;
+  from_id: string | null;
+  from_name: string | null;
+}
+
+interface AccessRow {
+  item_id: string;
+  item_name: string;
+  kind: 'folder' | 'file';
+  owner_id: string;
+  owner_name: string;
+  user_id: string;
+  username: string;
+  display_name: string;
+  role: 'viewer' | 'editor';
+  granted_by: string | null;
+  created_at: string;
+}
+
+type LinkAccess = 'download' | 'edit' | 'file_drop';
+
+interface LinkView {
+  id: string;
+  item_id: string;
+  item_name: string;
+  item_kind: 'folder' | 'file';
+  access: LinkAccess;
+  expires_at: string;
+  has_password: boolean;
+  max_downloads: number | null;
+  downloads: number;
+  reason: string;
+  status: 'pending' | 'active' | 'rejected' | 'revoked' | 'expired' | 'exhausted';
+  revision: number;
+  created_by: string;
+  created_at: string;
+  reviewed_by: string | null;
+  reviewed_at: string | null;
+  review_note: string | null;
+  self_approved: boolean;
+  token: string | null;
+  owner_name: string;
+  path: string;
+  files: number;
+  total_bytes: number;
+}
+
+interface LinkInfo {
+  needs_password: boolean;
+  name: string | null;
+  kind: 'folder' | 'file' | null;
+  access: LinkAccess | null;
+  item_id: string | null;
+  size: number | null;
+  expires_at: string | null;
+  download_limit: number | null;
+}
+
+interface PublicItem {
+  id: string;
+  kind: 'folder' | 'file';
+  name: string;
+  size: number;
+  updated_at: string;
+}
+
+interface PublicListing {
+  path: { id: string; name: string }[];
+  items: PublicItem[];
 }
 
 interface SessionInfo {
@@ -60,6 +147,8 @@ interface Overview {
   users_active: number;
   users_disabled: number;
   uploads_in_progress: number;
+  links_pending: number;
+  links_active: number;
   tls_self_signed: boolean;
   version: string;
 }
@@ -68,6 +157,8 @@ interface Settings {
   trash_days: number;
   audit_days: number;
   session_idle_hours: number;
+  link_max_days: number;
+  link_password_required: boolean;
 }
 
 interface AuditRow {
@@ -93,6 +184,8 @@ type Conflict = 'fail' | 'rename' | 'replace';
 
 interface Upload {
   key: number;
+  /** '/uploads' for the signed-in user, or a share link's upload path. */
+  base: string;
   file: File;
   name: string;
   parentId: string | null;
@@ -150,6 +243,9 @@ async function api<T>(method: string, path: string, body?: unknown): Promise<T> 
 const PIECE = 8 * 1024 * 1024;
 
 const P: Record<string, string> = {
+  share: 'M18 16.08c-.76 0-1.44.3-1.96.77L8.91 12.7c.05-.23.09-.46.09-.7s-.04-.47-.09-.7l7.05-4.11c.54.5 1.25.81 2.04.81 1.66 0 3-1.34 3-3s-1.34-3-3-3-3 1.34-3 3c0 .24.04.47.09.7L8.04 9.81C7.5 9.31 6.79 9 6 9c-1.66 0-3 1.34-3 3s1.34 3 3 3c.79 0 1.5-.31 2.04-.81l7.12 4.16c-.05.21-.08.43-.08.65 0 1.61 1.31 2.92 2.92 2.92s2.92-1.31 2.92-2.92-1.31-2.92-2.92-2.92z',
+  link: 'M3.9 12c0-1.71 1.39-3.1 3.1-3.1h4V7H7c-2.76 0-5 2.24-5 5s2.24 5 5 5h4v-1.9H7c-1.71 0-3.1-1.39-3.1-3.1zM8 13h8v-2H8v2zm9-6h-4v1.9h4c1.71 0 3.1 1.39 3.1 3.1s-1.39 3.1-3.1 3.1h-4V17h4c2.76 0 5-2.24 5-5s-2.24-5-5-5z',
+  shared: 'M20 6h-8l-2-2H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2zm-5 3c1.1 0 2 .9 2 2s-.9 2-2 2-2-.9-2-2 .9-2 2-2zm4 8h-8v-1c0-1.33 2.67-2 4-2s4 .67 4 2v1z',
   folder: 'M10 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z',
   doc: 'M14 2H6c-1.1 0-2 .9-2 2v16c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V8l-6-6zm2 16H8v-2h8v2zm0-4H8v-2h8v2zm-3-5V3.5L18.5 9H13z',
   image: 'M21 19V5c0-1.1-.9-2-2-2H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2zM8.5 13.5l2.5 3.01L14.5 12l4.5 6H5l3.5-4.5z',
@@ -287,6 +383,27 @@ function randomPassword(): string {
 }
 
 const ROLE_LABEL: Record<Role, string> = { admin: 'Admin', user: 'User', readonly: 'Read-only' };
+const ACCESS_LABEL: Record<LinkAccess, string> = { download: 'Download', edit: 'Edit', file_drop: 'File drop' };
+const ACCESS_HELP: Record<LinkAccess, string> = {
+  download: 'Visitors can see and download.',
+  edit: 'Visitors can download, upload, rename and delete inside the folder.',
+  file_drop: 'Visitors can only upload. They cannot see what is in the folder.',
+};
+const STATUS_TAG: Record<LinkView['status'], string> = {
+  pending: 'warn', active: 'ok', rejected: 'err', revoked: '', expired: '', exhausted: '',
+};
+const linkUrl = (token: string) => `${location.origin}/s/${token}`;
+
+/** A date input value (local day) as the end of that day. */
+function endOfDay(day: string): string {
+  const d = new Date(`${day}T23:59:59`);
+  return d.toISOString();
+}
+
+function dayInput(d: Date): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
 
 function wave(key: number, fraction: number): TemplateResult {
   const w = 300;
@@ -307,16 +424,24 @@ type View =
   | { name: 'drive'; folder: string | null; owner: string | null }
   | { name: 'search'; q: string }
   | { name: 'trash' }
-  | { name: 'admin'; tab: 'overview' | 'users' | 'audit' | 'settings' };
+  | { name: 'shared' }
+  | { name: 'link'; token: string; folder: string | null }
+  | { name: 'admin'; tab: AdminTab };
+
+type AdminTab = 'overview' | 'users' | 'access' | 'links' | 'audit' | 'settings';
+type LinkTab = 'pending' | 'active' | 'history';
 
 function parseRoute(): View {
   const path = location.pathname;
   const q = new URLSearchParams(location.search);
+  const link = path.match(/^\/s\/([A-Za-z0-9_-]+)$/);
+  if (link) return { name: 'link', token: link[1], folder: q.get('f') };
   if (path === '/search') return { name: 'search', q: q.get('q') ?? '' };
   if (path === '/trash') return { name: 'trash' };
+  if (path === '/shared') return { name: 'shared' };
   if (path === '/admin') return { name: 'admin', tab: 'overview' };
-  const admin = path.match(/^\/admin\/(users|audit|settings)$/);
-  if (admin) return { name: 'admin', tab: admin[1] as 'users' | 'audit' | 'settings' };
+  const admin = path.match(/^\/admin\/(users|access|links|audit|settings)$/);
+  if (admin) return { name: 'admin', tab: admin[1] as AdminTab };
   const folder = path.match(/^\/drive\/([0-9a-f-]{36})$/);
   if (folder) return { name: 'drive', folder: folder[1], owner: null };
   return { name: 'drive', folder: null, owner: q.get('owner') };
@@ -330,6 +455,14 @@ class DrivikApp extends LitElement {
 
   private listing: Listing | null = null;
   private trashItems: Item[] = [];
+  private sharedItems: SharedItem[] = [];
+  private sharedUnseen = 0;
+  private access: AccessRow[] = [];
+  private adminLinks: LinkView[] = [];
+  private linkTab: LinkTab = 'pending';
+  private linkInfo: LinkInfo | null = null;
+  private linkToken = '';
+  private linkListing: PublicListing | null = null;
   private results: Item[] = [];
   private selected: Item | null = null;
   private showDetails = localStorage.getItem('drivik.details') === '1';
@@ -390,6 +523,7 @@ class DrivikApp extends LitElement {
   }
 
   private async boot() {
+    if (parseRoute().name === 'link') return this.route();
     try {
       const setup = await api<{ needed: boolean }>('GET', '/setup');
       if (setup.needed) {
@@ -415,7 +549,8 @@ class DrivikApp extends LitElement {
       this.view = { name: 'password' };
       return this.r();
     }
-    if (location.pathname === '/' || location.pathname === '/login') history.replaceState(null, '', '/drive');
+    const home = this.me.role === 'readonly' ? '/shared' : '/drive';
+    if (location.pathname === '/' || location.pathname === '/login') history.replaceState(null, '', home);
     this.route();
   }
 
@@ -433,9 +568,9 @@ class DrivikApp extends LitElement {
   };
 
   private route() {
-    if (!this.me) return;
     let view = parseRoute();
-    if (view.name === 'admin' && this.me.role !== 'admin') {
+    if (view.name !== 'link' && !this.me) return;
+    if (view.name === 'admin' && this.me?.role !== 'admin') {
       history.replaceState(null, '', '/drive');
       view = { name: 'drive', folder: null, owner: null };
     }
@@ -445,6 +580,16 @@ class DrivikApp extends LitElement {
     this.selected = null;
     this.pageError = '';
     this.load();
+    if (this.me && view.name !== 'shared') this.loadUnseen();
+  }
+
+  private async loadUnseen() {
+    try {
+      this.sharedUnseen = (await api<{ count: number }>('GET', '/shared/unseen')).count;
+      this.r();
+    } catch {
+      // The badge is a hint; the page itself reports real errors.
+    }
   }
 
   private async load() {
@@ -461,6 +606,23 @@ class DrivikApp extends LitElement {
       } else if (v.name === 'trash') {
         const items = await api<Item[]>('GET', '/trash');
         if (current()) this.trashItems = items;
+      } else if (v.name === 'shared') {
+        const items = await api<SharedItem[]>('GET', '/shared');
+        if (current()) {
+          this.sharedItems = items;
+          this.sharedUnseen = 0;
+        }
+      } else if (v.name === 'link') {
+        const base = `/s/${v.token}`;
+        // Fetched once per link, so moving between folders is not logged as another visit.
+        const info = this.linkInfo && this.linkToken === v.token ? this.linkInfo : await api<LinkInfo>('GET', base);
+        const browsable = info.kind === 'folder' && (info.access === 'download' || info.access === 'edit');
+        const listing = browsable ? await api<PublicListing>('GET', `${base}/folders/${v.folder ?? info.item_id}/children`) : null;
+        if (current()) {
+          this.linkInfo = info;
+          this.linkToken = v.token;
+          this.linkListing = listing;
+        }
       } else if (v.name === 'search') {
         const results = await api<Item[]>('GET', `/search?q=${encodeURIComponent(v.q)}`);
         if (current()) this.results = results;
@@ -477,6 +639,14 @@ class DrivikApp extends LitElement {
           const settings = await api<Settings>('GET', '/admin/settings');
           if (current()) this.settings = settings;
         }
+        if (v.tab === 'access') {
+          const access = await api<AccessRow[]>('GET', '/admin/access');
+          if (current()) this.access = access;
+        }
+        if (v.tab === 'links') {
+          const links = await api<LinkView[]>('GET', `/admin/links?state=${this.linkTab}`);
+          if (current()) this.adminLinks = links;
+        }
         if (v.tab === 'audit') await this.loadAudit(false);
       }
     } catch (e) {
@@ -489,7 +659,7 @@ class DrivikApp extends LitElement {
   }
 
   private handleAuth(e: unknown): boolean {
-    if (e instanceof ApiError && e.status === 401 && this.view.name !== 'login') {
+    if (e instanceof ApiError && e.status === 401 && this.view.name !== 'login' && this.view.name !== 'link') {
       this.me = null;
       this.view = { name: 'login' };
       this.closeLayers();
@@ -546,7 +716,7 @@ class DrivikApp extends LitElement {
       await work();
     } catch (e) {
       if (this.handleAuth(e)) return;
-      const inline = this.dialog || this.view.name === 'setup' || this.view.name === 'login' || this.view.name === 'password';
+      const inline = this.dialog || ['setup', 'login', 'password', 'link'].includes(this.view.name);
       if (inline) this.dialogError = this.message(e);
       else this.toast(this.message(e), true);
     } finally {
@@ -713,6 +883,7 @@ class DrivikApp extends LitElement {
     if (v.name === 'setup') return html`${this.renderSetup()}${this.renderSnacks()}`;
     if (v.name === 'login') return html`${this.renderLogin()}${this.renderSnacks()}`;
     if (v.name === 'password') return html`${this.renderForcedPassword()}${this.renderSnacks()}`;
+    if (v.name === 'link') return this.renderLinkPage(v.token, v.folder);
     const me = this.me!;
     const canAdd = v.name === 'drive' && !!this.listing?.can_write;
     const railLink = (href: string, icon: string, label: string, on: boolean) =>
@@ -728,8 +899,13 @@ class DrivikApp extends LitElement {
                 this.r();
               }}>${ic('add')}</button>`
             : html`<div class="fab-space"></div>`}
-          ${railLink('/drive', 'home', 'My Drive', v.name === 'drive' || v.name === 'search')}
-          ${railLink('/trash', 'trash', 'Trash', v.name === 'trash')}
+          ${me.role !== 'readonly' ? railLink('/drive', 'home', 'My Drive', (v.name === 'drive' && this.listing?.owner.id === me.id) || v.name === 'search') : nothing}
+          <a href="/shared" class=${v.name === 'shared' || (v.name === 'drive' && !!this.listing && this.listing.owner.id !== me.id && !this.listing.admin_view) ? 'on' : ''}
+            @click=${this.nav} aria-current=${v.name === 'shared' ? 'page' : 'false'}>
+            <span class="pill">${ic('shared')}${this.sharedUnseen
+              ? html`<span class="badge" aria-label="${this.sharedUnseen} new">${this.sharedUnseen > 99 ? '99+' : this.sharedUnseen}</span>`
+              : nothing}</span>Shared</a>
+          ${me.role !== 'readonly' ? railLink('/trash', 'trash', 'Trash', v.name === 'trash') : nothing}
           ${me.role === 'admin' ? railLink('/admin', 'shield', 'Admin', v.name === 'admin') : nothing}
           <div class="sep"></div>
         </nav>
@@ -741,7 +917,7 @@ class DrivikApp extends LitElement {
               if (q) this.go(`/search?q=${encodeURIComponent(q)}`);
             }}>
               ${ic('search')}
-              <input name="q" placeholder="Search your drive" aria-label="Search your drive"
+              <input name="q" placeholder="Search files" aria-label="Search files"
                 .value=${v.name === 'search' ? v.q : ''} />
             </form>
             <div class="grow"></div>
@@ -808,6 +984,7 @@ class DrivikApp extends LitElement {
     if (v.name === 'drive') return this.renderDrive();
     if (v.name === 'search') return this.renderSearch(v.q);
     if (v.name === 'trash') return this.renderTrash();
+    if (v.name === 'shared') return this.renderShared();
     if (v.name === 'admin') return this.renderAdmin(v.tab);
     return nothing;
   }
@@ -819,16 +996,22 @@ class DrivikApp extends LitElement {
 
   // Drive
 
+  /** Signed in as someone who reaches this folder only because it was shared with them. */
+  private viaShare(l: Listing | null): boolean {
+    return !!l && l.owner.id !== this.me!.id && this.me!.role !== 'admin';
+  }
+
   private driveRoot(): string {
     const l = this.listing;
     if (!l || l.owner.id === this.me!.id) return '/drive';
+    if (this.viaShare(l)) return '/shared';
     return `/drive?owner=${l.owner.id}`;
   }
 
   private renderDrive() {
     const l = this.listing;
     const mine = !l || l.owner.id === this.me!.id;
-    const rootName = mine ? 'My Drive' : `${l!.owner.display_name}'s drive`;
+    const rootName = mine ? 'My Drive' : this.viaShare(l) ? 'Shared with me' : `${l!.owner.display_name}'s drive`;
     const folders = l?.items.filter((i) => i.kind === 'folder') ?? [];
     const files = l?.items.filter((i) => i.kind === 'file') ?? [];
     const dropHandlers = l?.can_write
@@ -852,8 +1035,8 @@ class DrivikApp extends LitElement {
       : null;
     return html`<section class="panel ${this.dragging ? 'drop' : ''}"
         @dragover=${dropHandlers?.over} @dragleave=${dropHandlers?.leave} @drop=${dropHandlers?.drop}>
-        ${!mine
-          ? html`<div class="notice info">${ic('eye')}<div>You are viewing <b>${l!.owner.display_name}</b>'s drive as an admin.
+        ${l?.admin_view
+          ? html`<div class="notice info">${ic('eye')}<div>You are viewing <b>${l.owner.display_name}</b>'s drive as an admin.
               Every folder you open and file you download here is recorded in the audit log.</div></div>`
           : nothing}
         <div class="head">
@@ -862,13 +1045,16 @@ class DrivikApp extends LitElement {
             ${l?.path.map((c) => html`${ic('chev')}<a href="/drive/${c.id}" @click=${this.nav}>${c.name}</a>`)}
           </nav>
           <div class="grow"></div>
+          ${l?.folder && l.can_write
+            ? html`<button class="btn tonal" @click=${() => this.shareDialog(l.folder!)}>${ic('share')} Share</button>`
+            : nothing}
           ${this.layoutToggle()}
           <button class="icon-btn" title="Details" aria-label="Toggle details" aria-pressed=${this.showDetails}
             @click=${() => this.toggleDetails()}>${ic('info')}</button>
         </div>
         ${this.pageError ? this.renderError() : nothing}
-        ${l && !l.can_write && mine
-          ? html`<div class="notice info">${ic('lock')}<div>Your account is read-only. You can browse and download, but not add or change files.</div></div>`
+        ${l && !l.can_write && !l.admin_view
+          ? html`<div class="notice info">${ic('lock')}<div>You can browse and download here, but not add or change files.</div></div>`
           : nothing}
         ${l && l.items.length === 0 && !this.loading
           ? html`<div class="empty">
@@ -991,7 +1177,11 @@ class DrivikApp extends LitElement {
   }
 
   private itemMenu(item: Item) {
-    const writable = this.view.name === 'search' ? this.me!.role !== 'readonly' : !!this.listing?.can_write;
+    const v = this.view.name;
+    const writable =
+      v === 'search' ? this.me!.role !== 'readonly'
+      : v === 'shared' ? (item as SharedItem).role === 'editor' && this.me!.role !== 'readonly'
+      : !!this.listing?.can_write;
     return html`
       ${item.kind === 'folder'
         ? html`<button role="menuitem" @click=${() => this.open(item)}>${ic('folder')} Open</button>`
@@ -1002,9 +1192,10 @@ class DrivikApp extends LitElement {
         this.closeLayers();
       }}>${ic('info')} Details</button>
       ${writable
-        ? html`<hr />
+        ? html`<button role="menuitem" @click=${() => this.shareDialog(item)}>${ic('share')} Share</button>
+            <hr />
             <button role="menuitem" @click=${() => this.rename(item)}>${ic('edit')} Rename</button>
-            <button role="menuitem" @click=${() => this.move(item)}>${ic('move')} Move</button>
+            ${v === 'shared' ? nothing : html`<button role="menuitem" @click=${() => this.move(item)}>${ic('move')} Move</button>`}
             <hr />
             <button role="menuitem" class="danger" @click=${() => this.trash(item)}>${ic('trash')} Move to trash</button>`
         : nothing}`;
@@ -1024,8 +1215,9 @@ class DrivikApp extends LitElement {
       <form @submit=${(e: Event) => {
         const name = this.form(e).name.trim();
         this.act(async () => {
+          const shown = this.dialog;
           await save(name);
-          this.closeLayers();
+          if (this.dialog === shown) this.closeLayers();
         });
       }}>
         <div class="field"><label for="nm">${label}</label>
@@ -1087,6 +1279,21 @@ class DrivikApp extends LitElement {
       }
       this.r();
     };
+    const rootOk = ownerId === this.me!.id || this.me!.role === 'admin';
+    const moveTo = async (here: string | null, confirm: boolean) => {
+      try {
+        await api('POST', `/items/${item.id}/move`, { parent_id: here, confirm });
+      } catch (e) {
+        if (e instanceof ApiError && e.code === 'SHARING_CHANGES') {
+          this.confirm('Move out of the shared folder?', e.message, 'Move anyway', () => moveTo(here, true));
+          return;
+        }
+        throw e;
+      }
+      this.closeLayers();
+      this.toast(`Moved “${item.name}”.`);
+      await this.load();
+    };
     this.openDialog(() => {
       const l = state.listing;
       const here = l?.folder?.id ?? null;
@@ -1094,7 +1301,9 @@ class DrivikApp extends LitElement {
       const blocked = here === item.parent_id || l?.path.some((c) => c.id === item.id) || here === item.id;
       return html`<h2>Move “${item.name}”</h2>
         <nav class="crumbs sm">
-          <a href="#" @click=${(e: Event) => { e.preventDefault(); browse(null); }}>${ownerId === this.me!.id ? 'My Drive' : `${item.owner_name}'s drive`}</a>
+          ${rootOk
+            ? html`<a href="#" @click=${(e: Event) => { e.preventDefault(); browse(null); }}>${ownerId === this.me!.id ? 'My Drive' : `${item.owner_name}'s drive`}</a>`
+            : nothing}
           ${l?.path.map((c) => html`${ic('chev')}<a href="#" @click=${(e: Event) => { e.preventDefault(); browse(c.id); }}>${c.name}</a>`)}
         </nav>
         <div class="picker">
@@ -1110,15 +1319,175 @@ class DrivikApp extends LitElement {
         ${this.dialogError ? html`<p class="error-text" role="alert">${this.dialogError}</p>` : nothing}
         <div class="actions">
           <button class="btn text" @click=${() => this.closeLayers()}>Cancel</button>
-          <button class="btn filled" ?disabled=${this.busy || !l || blocked} @click=${() => this.act(async () => {
-            await api('POST', `/items/${item.id}/move`, { parent_id: here });
-            this.closeLayers();
-            this.toast(`Moved “${item.name}”.`);
-            await this.load();
-          })}>Move here</button>
+          <button class="btn filled" ?disabled=${this.busy || !l || blocked || (!here && !rootOk)}
+            @click=${() => this.act(() => moveTo(here, false))}>Move here</button>
         </div>`;
     });
-    browse(null);
+    browse(rootOk ? null : item.parent_id);
+  }
+
+  // Sharing
+
+  private renderShared() {
+    const items = this.sharedItems;
+    return html`<section class="panel">
+      <div class="head"><h1 class="grow">Shared with me</h1></div>
+      ${this.pageError ? this.renderError() : nothing}
+      ${!this.loading && !items.length && !this.pageError
+        ? html`<div class="empty"><div class="shape-hero soft">${ic('shared')}</div><h2>Nothing shared with you yet</h2>
+            <p class="muted">Files and folders others share with you appear here.</p></div>`
+        : nothing}
+      ${items.length
+        ? html`<div class="table-wrap"><table>
+            <thead><tr><th>Name</th><th>Owner</th><th>Access</th><th>Shared</th><th></th></tr></thead>
+            <tbody>${items.map(
+              (i) => html`<tr class="click" tabindex="0" @click=${() => this.open(i)} @keydown=${(e: KeyboardEvent) => e.key === 'Enter' && this.open(i)}>
+                <td class="wrap"><div class="namecell">${itemIcon(i)}<span>${i.name}</span></div></td>
+                <td class="muted">${i.owner_name}</td>
+                <td><span class="tag ${i.role === 'editor' ? 'pri' : ''}">${i.role === 'editor' ? 'Editor' : 'Viewer'}</span></td>
+                <td class="muted">${ago(i.shared_at)}${i.shared_by ? ` by ${i.shared_by}` : ''}</td>
+                <td @click=${(e: Event) => e.stopPropagation()}>${this.moreButton(i)}</td>
+              </tr>`,
+            )}</tbody></table></div>`
+        : nothing}
+    </section>`;
+  }
+
+  private shareDialog(item: Pick<Item, 'id' | 'name' | 'kind' | 'owner_name'>) {
+    const state = {
+      shares: null as { owner_id: string; direct: Grant[]; inherited: Grant[] } | null,
+      links: [] as LinkView[],
+      error: '',
+    };
+    const load = async () => {
+      try {
+        [state.shares, state.links] = await Promise.all([
+          api<{ owner_id: string; direct: Grant[]; inherited: Grant[] }>('GET', `/items/${item.id}/shares`),
+          api<LinkView[]>('GET', `/items/${item.id}/links`),
+        ]);
+      } catch (e) {
+        state.error = this.message(e);
+      }
+      this.r();
+    };
+    const grant = (userId: string, role: string) => api('PUT', `/items/${item.id}/shares/${userId}`, { role });
+    const add = (e: Event) => {
+      const f = this.form(e);
+      this.act(async () => {
+        const who = await api<{ id: string; display_name: string }>('GET', `/users/lookup?username=${encodeURIComponent(f.username.trim())}`);
+        await grant(who.id, f.role);
+        (e.target as HTMLFormElement).reset();
+        this.toast(`Shared with ${who.display_name}.`);
+        await load();
+      });
+    };
+    const person = (g: Grant, editable: boolean) => html`<div class="setting">
+      <span class="avatar sm">${initials(g.display_name)}</span>
+      <div class="txt"><b>${g.display_name}</b>
+        <span class="muted small">${g.username}${editable ? '' : ` · from ${g.from_name ? `“${g.from_name}”` : 'a folder above'}`}</span></div>
+      ${editable
+        ? html`<select class="input sm" aria-label="Access for ${g.display_name}" @change=${(e: Event) => this.act(async () => {
+              await grant(g.user_id, (e.target as HTMLSelectElement).value);
+              await load();
+            })}>
+              <option value="viewer" ?selected=${g.role === 'viewer'}>Viewer</option>
+              <option value="editor" ?selected=${g.role === 'editor'}>Editor</option>
+            </select>
+            <button class="icon-btn" aria-label="Remove ${g.display_name}" title="Remove" @click=${() => this.act(async () => {
+              await api('DELETE', `/items/${item.id}/shares/${g.user_id}`);
+              await load();
+            })}>${ic('close')}</button>`
+        : html`<span class="tag">${g.role === 'editor' ? 'Editor' : 'Viewer'}</span>`}
+    </div>`;
+    this.openDialog(() => html`<h2>Share “${item.name}”</h2>
+      <form class="row" @submit=${add}>
+        <input class="input grow" name="username" required placeholder="Username" aria-label="Username to share with" autocomplete="off" />
+        <select class="input sm" name="role" aria-label="Access"><option value="viewer">Viewer</option><option value="editor">Editor</option></select>
+        <button class="btn filled" ?disabled=${this.busy}>Share</button>
+      </form>
+      <p class="muted small">Type the exact username. Viewers can open and download. Editors can also add, rename, move, delete and share.</p>
+      ${state.error ? html`<p class="error-text">${state.error}</p>` : nothing}
+      ${this.dialogError ? html`<p class="error-text" role="alert">${this.dialogError}</p>` : nothing}
+      <h3 class="section-label">People with access</h3>
+      <div class="setting"><span class="avatar sm">${initials(item.owner_name)}</span>
+        <div class="txt"><b>${item.owner_name}</b></div><span class="tag pri">Owner</span></div>
+      ${state.shares?.direct.map((g) => person(g, true))}
+      ${state.shares?.inherited.map((g) => person(g, false))}
+      <h3 class="section-label">Links</h3>
+      ${state.links.length ? nothing : html`<p class="muted small">No links. Every link needs approval from an admin before it works.</p>`}
+      ${state.links.map((l) => html`<div class="setting">${ic('link')}
+        <div class="txt"><b>${ACCESS_LABEL[l.access]} <span class="tag ${STATUS_TAG[l.status]}">${l.status}</span>
+          ${l.has_password ? html`<span class="tag">${ic('lock')} Password</span>` : nothing}</b>
+          <span class="muted small">Expires ${dateTime(l.expires_at)}${l.max_downloads ? ` · ${l.downloads} of ${l.max_downloads} downloads` : ''}
+            ${l.review_note ? html`<br />Admin: ${l.review_note}` : nothing}</span></div>
+        ${l.token
+          ? html`<button class="icon-btn" title="Copy link" aria-label="Copy link" @click=${() => navigator.clipboard?.writeText(linkUrl(l.token!)).then(
+              () => this.toast('Link copied.'), () => this.toast('Copy failed.', true))}>${ic('copy')}</button>`
+          : nothing}
+        ${l.status === 'revoked' ? nothing : html`
+          <button class="icon-btn" title="Change" aria-label="Change link" @click=${() => this.linkDialog(item, l)}>${ic('edit')}</button>
+          <button class="icon-btn" title="Turn off" aria-label="Turn off link" @click=${() => this.act(async () => {
+            await api('DELETE', `/links/${l.id}`);
+            await load();
+          })}>${ic('close')}</button>`}
+      </div>`)}
+      <div class="actions">
+        <button class="btn tonal" @click=${() => this.linkDialog(item)}>${ic('link')} Request a link</button>
+        <button class="btn filled" @click=${() => { this.closeLayers(); if (this.view.name === 'shared' || this.view.name === 'drive') this.load(); }}>Done</button>
+      </div>`);
+    load();
+  }
+
+  private linkDialog(item: Pick<Item, 'id' | 'name' | 'kind' | 'owner_name'>, existing?: LinkView) {
+    const accesses: LinkAccess[] = item.kind === 'folder' ? ['download', 'edit', 'file_drop'] : ['download'];
+    const state = { access: existing?.access ?? 'download' as LinkAccess };
+    const week = new Date(Date.now() + 7 * 86400000);
+    const back = () => this.shareDialog(item);
+    const submit = (e: Event) => {
+      const f = this.form(e);
+      const body = {
+        access: f.access,
+        expires_at: endOfDay(f.expires),
+        password: f.password || null,
+        remove_password: f.remove_password === 'on',
+        max_downloads: f.max_downloads ? Number(f.max_downloads) : null,
+        reason: f.reason,
+      };
+      this.act(async () => {
+        if (existing) await api('PATCH', `/links/${existing.id}`, body);
+        else await api('POST', `/items/${item.id}/links`, body);
+        this.toast(existing ? 'Link changed. It needs approval again.' : 'Link requested. It works once an admin approves it.');
+        back();
+      });
+    };
+    this.openDialog(() => html`<h2>${existing ? 'Change link' : 'Request a link'} for “${item.name}”</h2>
+      <form @submit=${submit}>
+        <div class="field"><label for="la">Access</label>
+          <select class="input" id="la" name="access" @change=${(e: Event) => { state.access = (e.target as HTMLSelectElement).value as LinkAccess; this.r(); }}>
+            ${accesses.map((a) => html`<option value=${a} ?selected=${a === state.access}>${ACCESS_LABEL[a]}</option>`)}
+          </select></div>
+        <p class="muted small">${ACCESS_HELP[state.access]}</p>
+        <div class="field"><label for="le">Expires at the end of</label>
+          <input class="input" id="le" name="expires" type="date" required min=${dayInput(new Date())}
+            .value=${dayInput(existing ? new Date(existing.expires_at) : week)} /></div>
+        <div class="field"><label for="lp">Password ${existing?.has_password ? '(leave empty to keep the current one)' : '(optional)'}</label>
+          <input class="input" id="lp" name="password" type="password" minlength="12" autocomplete="new-password" /></div>
+        ${existing?.has_password
+          ? html`<label class="row small"><input type="checkbox" name="remove_password" /> Remove the password</label>`
+          : nothing}
+        ${state.access === 'file_drop'
+          ? nothing
+          : html`<div class="field"><label for="lm">Download limit (optional)</label>
+              <input class="input" id="lm" name="max_downloads" type="number" min="1" max="10000" .value=${existing?.max_downloads ? String(existing.max_downloads) : ''} /></div>`}
+        <div class="field"><label for="lr">Why is this link needed?</label>
+          <textarea class="input" id="lr" name="reason" required maxlength="500" rows="3" .value=${existing?.reason ?? ''}></textarea></div>
+        <p class="muted small">An admin reviews every link before it works. Any change sends it for review again.</p>
+        ${this.dialogError ? html`<p class="error-text" role="alert">${this.dialogError}</p>` : nothing}
+        <div class="actions">
+          <button type="button" class="btn text" @click=${back}>Back</button>
+          <button class="btn filled" ?disabled=${this.busy}>${existing ? 'Save and send for approval' : 'Send for approval'}</button>
+        </div>
+      </form>`);
   }
 
   // Search
@@ -1294,10 +1663,10 @@ class DrivikApp extends LitElement {
       </div>`);
   }
 
-  private enqueue(file: File, parentId: string | null, ownerId: string, conflict: Conflict) {
+  private enqueue(file: File, parentId: string | null, ownerId: string, conflict: Conflict, base = '/uploads') {
     this.uploads = [
       ...this.uploads,
-      { key: ++this.seq, file, name: file.name, parentId, ownerId, conflict, id: null, sent: 0, status: 'waiting', error: '', abort: null },
+      { key: ++this.seq, base, file, name: file.name, parentId, ownerId, conflict, id: null, sent: 0, status: 'waiting', error: '', abort: null },
     ];
     this.r();
   }
@@ -1315,7 +1684,7 @@ class DrivikApp extends LitElement {
       this.uploading = false;
       this.r();
     }
-    if (this.view.name === 'drive') this.load();
+    if (this.view.name === 'drive' || this.view.name === 'link') this.load();
   }
 
   private async send(u: Upload) {
@@ -1324,7 +1693,7 @@ class DrivikApp extends LitElement {
     this.r();
     try {
       if (!u.id) {
-        const st = await api<UploadState>('POST', '/uploads', {
+        const st = await api<UploadState>('POST', u.base, {
           parent_id: u.parentId,
           owner_id: u.ownerId,
           name: u.name,
@@ -1334,17 +1703,17 @@ class DrivikApp extends LitElement {
         u.id = st.id;
         u.sent = st.received;
         if (u.status !== 'uploading') {
-          await this.discardUpload(st.id);
+          await this.discardUpload(u.base, st.id);
           return;
         }
       } else {
-        u.sent = (await api<UploadState>('GET', `/uploads/${u.id}`)).received;
+        u.sent = (await api<UploadState>('GET', `${u.base}/${u.id}`)).received;
       }
       while (u.sent < u.file.size) {
         if (u.status !== 'uploading') return;
         const end = Math.min(u.file.size, u.sent + PIECE);
         u.abort = new AbortController();
-        const res = await fetch(`/api/v1/uploads/${u.id}`, {
+        const res = await fetch(`/api/v1${u.base}/${u.id}`, {
           signal: u.abort.signal,
           method: 'PUT',
           headers: { 'X-Drivik': '1', 'Upload-Offset': String(u.sent), 'Content-Type': 'application/octet-stream' },
@@ -1357,7 +1726,7 @@ class DrivikApp extends LitElement {
         this.r();
       }
       if (u.status !== 'uploading') return;
-      await api<Item>('POST', `/uploads/${u.id}/complete`);
+      await api<Item>('POST', `${u.base}/${u.id}/complete`);
       u.status = 'done';
     } catch (e) {
       if (this.handleAuth(e)) {
@@ -1378,13 +1747,13 @@ class DrivikApp extends LitElement {
     u.status = 'cancelled';
     u.abort?.abort();
     this.r();
-    if (id) await this.discardUpload(id);
+    if (id) await this.discardUpload(u.base, id);
   }
 
-  private async discardUpload(id: string) {
+  private async discardUpload(base: string, id: string) {
     for (let attempt = 0; ; attempt++) {
       try {
-        await api('DELETE', `/uploads/${id}`);
+        await api('DELETE', `${base}/${id}`);
         return;
       } catch (e) {
         if (e instanceof ApiError && e.code === 'UPLOAD_BUSY' && attempt < 20) {
@@ -1429,6 +1798,109 @@ class DrivikApp extends LitElement {
         </div>`;
       })}
     </div>`;
+  }
+
+  // Public link page
+
+  private renderLinkPage(token: string, folder: string | null) {
+    const info = this.linkInfo;
+    const base = `/s/${token}`;
+    const unlock = (e: Event) => {
+      const f = this.form(e);
+      this.act(async () => {
+        await api('POST', `${base}/unlock`, { password: f.password });
+        this.dialogError = '';
+        this.linkInfo = null;
+        await this.load();
+      });
+    };
+    const upload = (e: Event) => {
+      const input = e.target as HTMLInputElement;
+      const files = Array.from(input.files ?? []);
+      input.value = '';
+      for (const file of files) this.enqueue(file, folder, '', 'rename', `${base}/uploads`);
+      this.pump();
+    };
+    const uploadButton = html`<button class="btn filled" @click=${() => this.querySelector<HTMLInputElement>('#link-files')?.click()}>
+      ${ic('upload')} Upload files</button>`;
+    let body: TemplateResult | typeof nothing = nothing;
+    if (this.pageError) {
+      body = html`<div class="empty"><div class="shape-hero soft">${ic('link')}</div><h2>Link not available</h2>
+        <p class="muted">${this.pageError}</p></div>`;
+    } else if (info?.needs_password) {
+      body = html`<form class="narrow" @submit=${unlock}>
+        <div class="shape-hero">${ic('lock')}</div>
+        <h1>This link is protected</h1>
+        <div class="field"><label for="lpw">Password</label>
+          <input class="input" id="lpw" name="password" type="password" required autofocus autocomplete="off" /></div>
+        ${this.dialogError ? html`<p class="error-text" role="alert">${this.dialogError}</p>` : nothing}
+        <div class="actions"><button class="btn filled" ?disabled=${this.busy}>Open</button></div>
+      </form>`;
+    } else if (info?.kind === 'file') {
+      body = html`<div class="empty">${itemIcon({ kind: 'file', name: info.name! })}
+        <h2>${info.name}</h2><p class="muted">${bytes(info.size ?? 0)}</p>
+        <a class="btn filled" href="/api/v1${base}/items/${info.item_id}/content" download>${ic('download')} Download</a></div>`;
+    } else if (info?.access === 'file_drop') {
+      body = html`<div class="empty"><div class="shape-hero soft">${ic('upload')}</div>
+        <h2>Send files to “${info.name}”</h2>
+        <p class="muted">You can upload here, but you cannot see what is already in the folder.</p>${uploadButton}</div>`;
+    } else if (info && this.linkListing) {
+      const l = this.linkListing;
+      const editable = info.access === 'edit';
+      const open = (i: PublicItem) => i.kind === 'folder' && this.go(`${base}?f=${i.id}`);
+      body = html`<div class="head">
+          <nav class="crumbs" aria-label="Folder path">
+            <a href=${base} @click=${this.nav}>${info.name}</a>
+            ${l.path.map((c) => html`${ic('chev')}<a href="${base}?f=${c.id}" @click=${this.nav}>${c.name}</a>`)}
+          </nav>
+          <div class="grow"></div>${editable ? uploadButton : nothing}
+        </div>
+        ${!this.loading && !l.items.length ? html`<p class="muted">This folder is empty.</p>` : nothing}
+        ${l.items.length
+          ? html`<div class="table-wrap"><table>
+              <thead><tr><th>Name</th><th>Modified</th><th>Size</th><th></th></tr></thead>
+              <tbody>${l.items.map((i) => html`<tr class=${i.kind === 'folder' ? 'click' : ''} tabindex="0"
+                  @click=${() => open(i)} @keydown=${(e: KeyboardEvent) => e.key === 'Enter' && open(i)}>
+                <td class="wrap"><div class="namecell">${itemIcon(i)}<span>${i.name}</span></div></td>
+                <td class="muted">${date(i.updated_at)}</td>
+                <td class="muted">${i.kind === 'folder' ? '—' : bytes(i.size)}</td>
+                <td @click=${(e: Event) => e.stopPropagation()}><div class="row end nowrap">
+                  ${i.kind === 'file'
+                    ? html`<a class="icon-btn" href="/api/v1${base}/items/${i.id}/content" download title="Download" aria-label="Download ${i.name}">${ic('download')}</a>`
+                    : nothing}
+                  ${editable
+                    ? html`<button class="icon-btn" title="Rename" aria-label="Rename ${i.name}" @click=${() =>
+                        this.nameDialog(`Rename ${i.kind}`, 'New name', i.name, 'Rename', async (name) => {
+                          await api('POST', `${base}/items/${i.id}/rename`, { name });
+                          await this.load();
+                        })}>${ic('edit')}</button>
+                      <button class="icon-btn" title="Delete" aria-label="Delete ${i.name}" @click=${() =>
+                        this.confirm(`Delete “${i.name}”?`, 'It moves to the owner’s trash.', 'Delete', async () => {
+                          await api('POST', `${base}/items/${i.id}/trash`);
+                          await this.load();
+                        })}>${ic('trash')}</button>`
+                    : nothing}
+                </div></td>
+              </tr>`)}</tbody></table></div>`
+          : nothing}`;
+    }
+    return html`<div class="link-page">
+        <header class="topbar"><span class="logo"><span class="mark">${ic('folder')}</span><span>Drivik</span></span>
+          <div class="grow"></div>
+          <button class="icon-btn" title="Theme" aria-label="Toggle dark mode" @click=${() => this.toggleTheme()}>${ic('dark')}</button></header>
+        <main class="panel">${body}
+          ${info?.expires_at
+            ? html`<p class="muted small mt">Shared through Drivik. This link works until ${dateTime(info.expires_at)}${info.download_limit
+                ? ` or ${info.download_limit} ${info.download_limit === 1 ? 'download' : 'downloads'}` : ''}.</p>`
+            : nothing}
+        </main>
+      </div>
+      ${this.dialog
+        ? html`<div class="scrim" @click=${(e: Event) => e.target === e.currentTarget && this.closeLayers()}>
+            <div class="dialog" role="dialog" aria-modal="true">${this.dialog()}</div></div>`
+        : nothing}
+      ${this.renderUploads()} ${this.renderSnacks()}
+      <input type="file" id="link-files" multiple hidden @change=${upload} />`;
   }
 
   // Sessions
@@ -1485,7 +1957,7 @@ class DrivikApp extends LitElement {
 
   // Admin
 
-  private renderAdmin(tab: 'overview' | 'users' | 'audit' | 'settings') {
+  private renderAdmin(tab: AdminTab) {
     const tabLink = (href: string, icon: string, label: string, on: boolean) =>
       html`<button class=${on ? 'on' : ''} aria-pressed=${on} @click=${() => this.go(href)}>${ic(icon)} ${label}</button>`;
     return html`<section class="panel">
@@ -1494,6 +1966,8 @@ class DrivikApp extends LitElement {
         <div class="group" role="group" aria-label="Admin sections">
           ${tabLink('/admin', 'dashboard', 'Overview', tab === 'overview')}
           ${tabLink('/admin/users', 'people', 'Users', tab === 'users')}
+          ${tabLink('/admin/access', 'shared', 'Access', tab === 'access')}
+          ${tabLink('/admin/links', 'link', 'Links', tab === 'links')}
           ${tabLink('/admin/audit', 'history', 'Audit log', tab === 'audit')}
           ${tabLink('/admin/settings', 'settings', 'Settings', tab === 'settings')}
         </div>
@@ -1501,6 +1975,8 @@ class DrivikApp extends LitElement {
       ${this.pageError ? this.renderError() : nothing}
       ${tab === 'overview' ? this.renderOverview() : nothing}
       ${tab === 'users' ? this.renderUsers() : nothing}
+      ${tab === 'access' ? this.renderAccess() : nothing}
+      ${tab === 'links' ? this.renderLinks() : nothing}
       ${tab === 'audit' ? this.renderAudit() : nothing}
       ${tab === 'settings' ? this.renderSettings() : nothing}
     </section>`;
@@ -1525,7 +2001,15 @@ class DrivikApp extends LitElement {
           <div class="v">${o.users_active}</div><div class="small">active · ${o.users_disabled} disabled</div></div>
         <div class="stat"><div class="row muted">${ic('upload')}<b>Uploads</b></div>
           <div class="v">${o.uploads_in_progress}</div><div class="muted small">in progress or paused</div></div>
+        <div class="stat click" role="button" tabindex="0" @click=${() => this.go('/admin/links')}
+          @keydown=${(e: KeyboardEvent) => e.key === 'Enter' && this.go('/admin/links')}>
+          <div class="row muted">${ic('link')}<b>Share links</b></div>
+          <div class="v">${o.links_active}</div><div class="muted small">active · ${o.links_pending} waiting for approval</div></div>
       </div>
+      ${o.links_pending
+        ? html`<div class="notice warn">${ic('link')}<div class="grow">${o.links_pending} ${o.links_pending === 1 ? 'link waits' : 'links wait'} for your approval.</div>
+            <button class="btn text" @click=${() => this.go('/admin/links')}>Review</button></div>`
+        : nothing}
       <h3 class="section-label">Security</h3>
       ${o.tls_self_signed
         ? html`<div class="notice warn">${ic('warn')}<div><b>Self-signed certificate.</b> Browsers show a warning until you trust it
@@ -1537,6 +2021,108 @@ class DrivikApp extends LitElement {
       <div class="notice info">${ic('key')}<div>Back up <code>/config/master.key</code> together with the database and <code>/data</code>.
         Without the key, files cannot be decrypted.</div></div>
       <p class="muted small">Drivik ${o.version}</p>`;
+  }
+
+  private renderAccess() {
+    const byItem = new Map<string, AccessRow[]>();
+    for (const row of this.access) byItem.set(row.item_id, [...(byItem.get(row.item_id) ?? []), row]);
+    const newShared = () =>
+      this.nameDialog('New shared folder', 'Folder name', 'Team files', 'Create', async (name) => {
+        const folder = await api<Item>('POST', '/folders', { parent_id: null, owner_id: this.me!.id, name });
+        await this.load();
+        this.shareDialog(folder);
+      });
+    return html`
+      <div class="row mb">
+        <span class="grow muted">${byItem.size} shared ${byItem.size === 1 ? 'item' : 'items'}. Open any user's drive from Users.</span>
+        <button class="btn filled" @click=${newShared}>${ic('newfolder')} New shared folder</button>
+      </div>
+      ${!this.loading && !byItem.size ? html`<p class="muted">Nothing is shared between users yet.</p>` : nothing}
+      ${byItem.size
+        ? html`<div class="table-wrap"><table>
+            <thead><tr><th>Item</th><th>Owner</th><th>People</th><th></th></tr></thead>
+            <tbody>${[...byItem.values()].map((rows) => {
+              const r = rows[0];
+              const item = { id: r.item_id, name: r.item_name, kind: r.kind, owner_name: r.owner_name };
+              return html`<tr>
+                <td class="wrap"><div class="namecell">${itemIcon(item)}<span>${r.item_name}</span></div></td>
+                <td class="muted">${r.owner_name}</td>
+                <td class="wrap">${rows.map((g) => html`<span class="tag ${g.role === 'editor' ? 'pri' : ''}">${g.display_name} · ${g.role}</span> `)}</td>
+                <td><div class="row end nowrap">
+                  ${r.kind === 'folder' ? html`<button class="btn text" @click=${() => this.go(`/drive/${r.item_id}`)}>Open</button>` : nothing}
+                  <button class="btn text" @click=${() => this.shareDialog(item)}>${ic('share')} Manage</button></div></td>
+              </tr>`;
+            })}</tbody></table></div>`
+        : nothing}`;
+  }
+
+  private renderLinks() {
+    const tab = (t: LinkTab, label: string) =>
+      html`<button class=${this.linkTab === t ? 'on' : ''} aria-pressed=${this.linkTab === t} @click=${() => {
+        this.linkTab = t;
+        this.load();
+      }}>${label}</button>`;
+    const settings = (l: LinkView) => html`${ACCESS_LABEL[l.access]} · until ${dateTime(l.expires_at)}
+      ${l.has_password ? ' · password' : ''}${l.max_downloads ? ` · ${l.downloads} of ${l.max_downloads} downloads` : l.downloads ? ` · ${l.downloads} downloads` : ''}`;
+    const approve = (l: LinkView) => this.act(async () => {
+      await api('POST', `/admin/links/${l.id}/approve`, { revision: l.revision });
+      this.toast(`Approved the link to “${l.item_name}”.`);
+      await this.load();
+    });
+    const reject = (l: LinkView) => this.openDialog(() => html`<h2>Reject the link to “${l.item_name}”?</h2>
+      <form @submit=${(e: Event) => {
+        const f = this.form(e);
+        this.act(async () => {
+          await api('POST', `/admin/links/${l.id}/reject`, { revision: l.revision, note: f.note });
+          this.closeLayers();
+          this.toast('Link rejected.');
+          await this.load();
+        });
+      }}>
+        <div class="field"><label for="rn">Reason, shown to ${l.created_by}</label>
+          <textarea class="input" id="rn" name="note" required maxlength="500" rows="3"></textarea></div>
+        ${this.dialogError ? html`<p class="error-text" role="alert">${this.dialogError}</p>` : nothing}
+        <div class="actions"><button type="button" class="btn text" @click=${() => this.closeLayers()}>Cancel</button>
+          <button class="btn danger" ?disabled=${this.busy}>Reject</button></div>
+      </form>`);
+    const list = this.adminLinks;
+    return html`
+      <div class="row mb"><div class="group" role="group" aria-label="Link lists">
+        ${tab('pending', 'Waiting')}${tab('active', 'Active')}${tab('history', 'History')}</div></div>
+      ${!this.loading && !list.length ? html`<p class="muted">No links here.</p>` : nothing}
+      ${this.linkTab === 'pending'
+        ? list.map((l) => html`<div class="card-block">
+            <h3>${itemIcon({ kind: l.item_kind, name: l.item_name })} ${l.item_name}</h3>
+            <dl class="kv">
+              <dt>Path</dt><dd>${l.owner_name}: ${l.path}</dd>
+              <dt>Requested by</dt><dd>${l.created_by}, ${ago(l.created_at)}</dd>
+              <dt>Reason</dt><dd>${l.reason}</dd>
+              <dt>Settings</dt><dd>${settings(l)}</dd>
+              <dt>Exposes</dt><dd>${l.access === 'file_drop' ? 'Nothing: visitors can only upload' : `${l.files} ${l.files === 1 ? 'file' : 'files'}, ${bytes(l.total_bytes)}`}</dd>
+            </dl>
+            <div class="actions">
+              <button class="btn text" ?disabled=${this.busy} @click=${() => reject(l)}>Reject</button>
+              <button class="btn filled" ?disabled=${this.busy} @click=${() => approve(l)}>${ic('check')} Approve</button>
+            </div></div>`)
+        : list.length
+          ? html`<div class="table-wrap"><table>
+              <thead><tr><th>Item</th><th>Status</th><th>Settings</th><th>Requested by</th><th>Reviewed by</th><th></th></tr></thead>
+              <tbody>${list.map((l) => html`<tr>
+                <td class="wrap"><div class="namecell">${itemIcon({ kind: l.item_kind, name: l.item_name })}<span>${l.item_name}</span></div>
+                  <div class="muted small">${l.owner_name}</div></td>
+                <td><span class="tag ${STATUS_TAG[l.status]}">${l.status}</span></td>
+                <td class="wrap muted small">${settings(l)}</td>
+                <td class="muted">${l.created_by}</td>
+                <td class="muted">${l.reviewed_by ?? '—'}${l.self_approved ? html` <span class="tag warn">self-approved</span>` : nothing}
+                  ${l.review_note ? html`<div class="small">${l.review_note}</div>` : nothing}</td>
+                <td>${l.status === 'active'
+                  ? html`<button class="btn text" @click=${() => this.confirm('Turn off this link?', 'Visitors can no longer use it.', 'Turn off', async () => {
+                      await api('DELETE', `/links/${l.id}`);
+                      await this.load();
+                    })}>Turn off</button>`
+                  : nothing}</td>
+              </tr>`)}</tbody></table></div>`
+          : nothing}`;
   }
 
   private renderUsers() {
@@ -1723,6 +2309,7 @@ class DrivikApp extends LitElement {
               ['', 'All actions'], ['sign_', 'Sign-in and sign-out'], ['account.', 'Lockouts'], ['session.', 'Sessions'],
               ['password.', 'Password changes'], ['user.', 'User management'], ['admin.access', 'Admin access'],
               ['file.', 'Files'], ['folder.', 'Folders'], ['item.', 'Items'], ['trash.', 'Trash'],
+              ['share.', 'Sharing'], ['link.', 'Share links'],
               ['settings.', 'Settings'], ['audit.', 'Audit exports'], ['setup', 'Setup'],
             ].map(
               ([v, label]) => html`<option value=${v} ?selected=${f.action === v}>${label}</option>`,
@@ -1784,13 +2371,15 @@ class DrivikApp extends LitElement {
         trash_days: Number(f.trash_days),
         audit_days: Number(f.audit_days),
         session_idle_hours: Number(f.session_idle_hours),
+        link_max_days: Number(f.link_max_days),
+        link_password_required: f.link_password_required === 'on',
       };
       this.act(async () => {
         this.settings = await api<Settings>('PUT', '/admin/settings', next);
         this.toast('Settings saved.');
       });
     };
-    const row = (name: keyof Settings, title: string, help: string, min: number, max: number, unit: string) =>
+    const row = (name: 'trash_days' | 'audit_days' | 'session_idle_hours' | 'link_max_days', title: string, help: string, min: number, max: number, unit: string) =>
       html`<div class="setting"><div class="txt"><b>${title}</b><span class="muted small">${help}</span></div>
         <input class="input sm" type="number" name=${name} min=${min} max=${max} required .value=${String(s[name])} aria-label=${title} />
         <span class="muted">${unit}</span></div>`;
@@ -1803,6 +2392,13 @@ class DrivikApp extends LitElement {
       <div class="card-block">
         <h3>${ic('lock')} Sessions</h3>
         ${row('session_idle_hours', 'Sign out after inactivity', 'Sessions end after this many idle hours, and after 7 days in any case. 1 to 168.', 1, 168, 'hours')}
+      </div>
+      <div class="card-block">
+        <h3>${ic('link')} Share links</h3>
+        ${row('link_max_days', 'Longest link expiry', 'People cannot ask for links that last longer. 1 to 365.', 1, 365, 'days')}
+        <label class="setting"><div class="txt"><b>Require a password</b>
+          <span class="muted small">Every new or changed link must have a password.</span></div>
+          <input type="checkbox" name="link_password_required" ?checked=${s.link_password_required} /></label>
       </div>
       <div class="row end">
         <button class="btn filled" ?disabled=${this.busy}>Save settings</button>

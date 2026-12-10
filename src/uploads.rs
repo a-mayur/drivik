@@ -11,25 +11,43 @@ use uuid::Uuid;
 
 use crate::app::AppState;
 use crate::audit::{self, Actor, Client, Outcome};
-use crate::auth::Session;
+use crate::auth::{Session, User};
 use crate::crypto::{CHUNK, FileKey, SEALED_CHUNK, chunk_count, sealed_size};
 use crate::error::{AppError, AppResult};
 use crate::items::{Item, get_item, validate_name, writable_target};
+use crate::links::{self, LinkCtx};
 
 const FREE_SPACE_RESERVE: u64 = 256 * 1024 * 1024;
 
 #[derive(Clone, sqlx::FromRow)]
-struct UploadRow {
+pub struct UploadRow {
     id: Uuid,
-    user_id: Uuid,
+    user_id: Option<Uuid>,
+    link_id: Option<Uuid>,
     owner_id: Uuid,
-    parent_id: Option<Uuid>,
+    pub parent_id: Option<Uuid>,
     name: String,
     size: i64,
     on_conflict: String,
     received: i64,
     dek_wrapped: Vec<u8>,
     nonce_prefix: Vec<u8>,
+}
+
+/// Who is sending an upload: a signed-in user, or a visitor on a share link.
+#[derive(Clone, Copy)]
+pub enum Uploader<'a> {
+    User(&'a User),
+    Link(&'a LinkCtx),
+}
+
+impl Uploader<'_> {
+    fn actor(&self) -> Actor<'_> {
+        match self {
+            Self::User(u) => Actor::User(u),
+            Self::Link(l) => Actor::Link(l.id),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -103,28 +121,56 @@ pub async fn create(
     Extension(s): Extension<Session>,
     Json(body): Json<NewUpload>,
 ) -> AppResult<(StatusCode, Json<UploadState>)> {
-    let name = validate_name(&body.name)?;
-    if !["fail", "rename", "replace"].contains(&body.on_conflict.as_str()) {
+    let (owner_id, parent_id) =
+        writable_target(&app, &s.user, body.parent_id, body.owner_id).await?;
+    let state = begin(
+        &app,
+        Uploader::User(&s.user),
+        owner_id,
+        parent_id,
+        &body.name,
+        body.size,
+        &body.on_conflict,
+    )
+    .await?;
+    Ok((StatusCode::CREATED, Json(state)))
+}
+
+/// Starts an upload into a folder the caller has already been checked against.
+pub async fn begin(
+    app: &AppState,
+    who: Uploader<'_>,
+    owner_id: Uuid,
+    parent_id: Option<Uuid>,
+    name: &str,
+    size: i64,
+    on_conflict: &str,
+) -> AppResult<UploadState> {
+    let name = validate_name(name)?;
+    if !["fail", "rename", "replace"].contains(&on_conflict) {
         return Err(AppError::bad_request(
             "INVALID_REQUEST",
             "on_conflict must be fail, rename or replace.",
         ));
     }
-    if body.size < 0 {
+    if size < 0 {
         return Err(AppError::bad_request(
             "INVALID_REQUEST",
             "size can't be negative.",
         ));
     }
-    let (owner_id, parent_id) =
-        writable_target(&app, &s.user, body.parent_id, body.owner_id).await?;
-    if let Some((_, kind)) = name_taken(&app, owner_id, parent_id, &name).await? {
-        let replace_folder = body.on_conflict == "replace" && kind == "folder";
-        if body.on_conflict == "fail" || replace_folder {
+    if let Some((_, kind)) = name_taken(app, owner_id, parent_id, &name).await? {
+        let replace_folder = on_conflict == "replace" && kind == "folder";
+        if on_conflict == "fail" || replace_folder {
             return Err(AppError::name_conflict());
         }
     }
-    let needed = sealed_size(body.size as u64) + FREE_SPACE_RESERVE;
+    // Space other uploads still need is already promised to them.
+    let promised: i64 =
+        sqlx::query_scalar("SELECT COALESCE(sum(size - received), 0)::bigint FROM uploads")
+            .fetch_one(&app.db)
+            .await?;
+    let needed = sealed_size(size as u64) + promised as u64 + FREE_SPACE_RESERVE;
     let free = app.storage.free_space()?;
     if free < needed {
         return Err(AppError::new(
@@ -135,42 +181,49 @@ pub async fn create(
     }
     let id = Uuid::new_v4();
     let (_, wrapped, prefix) = app.master.new_file_key(id);
+    let (user_id, link_id) = match who {
+        Uploader::User(u) => (Some(u.id), None),
+        Uploader::Link(l) => (None, Some(l.id)),
+    };
     sqlx::query(
-        "INSERT INTO uploads (id, user_id, owner_id, parent_id, name, size, on_conflict, dek_wrapped, nonce_prefix) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        "INSERT INTO uploads (id, user_id, link_id, owner_id, parent_id, name, size, on_conflict, dek_wrapped, nonce_prefix) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
     )
     .bind(id)
-    .bind(s.user.id)
+    .bind(user_id)
+    .bind(link_id)
     .bind(owner_id)
     .bind(parent_id)
     .bind(&name)
-    .bind(body.size)
-    .bind(&body.on_conflict)
+    .bind(size)
+    .bind(on_conflict)
     .bind(&wrapped)
     .bind(&prefix)
     .execute(&app.db)
     .await?;
     tokio::fs::File::create(app.storage.upload_path(id)).await?;
-    Ok((
-        StatusCode::CREATED,
-        Json(UploadState {
-            id,
-            size: body.size,
-            received: 0,
-            chunk_size: CHUNK,
-        }),
-    ))
+    Ok(UploadState {
+        id,
+        size,
+        received: 0,
+        chunk_size: CHUNK,
+    })
 }
 
-async fn own_upload(app: &AppState, s: &Session, id: Uuid) -> AppResult<UploadRow> {
+pub async fn own_upload(app: &AppState, who: Uploader<'_>, id: Uuid) -> AppResult<UploadRow> {
     let row: UploadRow = sqlx::query_as(
-        "SELECT id, user_id, owner_id, parent_id, name, size, on_conflict, received, dek_wrapped, nonce_prefix FROM uploads WHERE id = $1",
+        "SELECT id, user_id, link_id, owner_id, parent_id, name, size, on_conflict, received, dek_wrapped, nonce_prefix \
+         FROM uploads WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(&app.db)
     .await?
     .ok_or_else(AppError::not_found)?;
-    if row.user_id != s.user.id {
+    let mine = match who {
+        Uploader::User(u) => row.user_id == Some(u.id),
+        Uploader::Link(l) => row.link_id == Some(l.id),
+    };
+    if !mine {
         return Err(AppError::not_found());
     }
     Ok(row)
@@ -181,13 +234,17 @@ pub async fn status(
     Extension(s): Extension<Session>,
     Path(id): Path<Uuid>,
 ) -> AppResult<Json<UploadState>> {
-    let row = own_upload(&app, &s, id).await?;
-    Ok(Json(UploadState {
+    Ok(Json(state(&app, Uploader::User(&s.user), id).await?))
+}
+
+pub async fn state(app: &AppState, who: Uploader<'_>, id: Uuid) -> AppResult<UploadState> {
+    let row = own_upload(app, who, id).await?;
+    Ok(UploadState {
         id,
         size: row.size,
         received: row.received,
         chunk_size: CHUNK,
-    }))
+    })
 }
 
 struct Busy<'a> {
@@ -231,8 +288,20 @@ pub async fn append(
     headers: HeaderMap,
     body: Body,
 ) -> AppResult<Json<UploadState>> {
-    let _busy = Busy::take(&app, id)?;
-    let row = own_upload(&app, &s, id).await?;
+    Ok(Json(
+        receive(&app, Uploader::User(&s.user), id, &headers, body).await?,
+    ))
+}
+
+pub async fn receive(
+    app: &AppState,
+    who: Uploader<'_>,
+    id: Uuid,
+    headers: &HeaderMap,
+    body: Body,
+) -> AppResult<UploadState> {
+    let _busy = Busy::take(app, id)?;
+    let row = own_upload(app, who, id).await?;
     let offset: i64 = headers
         .get("upload-offset")
         .and_then(|v| v.to_str().ok())
@@ -250,12 +319,12 @@ pub async fn append(
         ));
     }
     if row.received == row.size {
-        return Ok(Json(UploadState {
+        return Ok(UploadState {
             id,
             size: row.size,
             received: row.received,
             chunk_size: CHUNK,
-        }));
+        });
     }
     let key = app
         .master
@@ -346,12 +415,12 @@ pub async fn append(
     if let Some(e) = failure {
         return Err(e);
     }
-    Ok(Json(UploadState {
+    Ok(UploadState {
         id,
         size: row.size,
         received: received as i64,
         chunk_size: CHUNK,
-    }))
+    })
 }
 
 async fn write_chunk(
@@ -370,8 +439,20 @@ pub async fn complete(
     Extension(s): Extension<Session>,
     Path(id): Path<Uuid>,
 ) -> AppResult<Json<Item>> {
+    Ok(Json(
+        finish_upload(&app, Uploader::User(&s.user), &client, id).await?,
+    ))
+}
+
+pub async fn finish_upload(
+    app: &AppState,
+    who: Uploader<'_>,
+    client: &Client,
+    id: Uuid,
+) -> AppResult<Item> {
+    let app = app.clone();
     let _busy = Busy::take(&app, id)?;
-    let row = own_upload(&app, &s, id).await?;
+    let row = own_upload(&app, who, id).await?;
     if row.size == 0 && row.received == 0 {
         let key = app
             .master
@@ -390,8 +471,10 @@ pub async fn complete(
             format!("Only {} of {} bytes have arrived.", row.received, row.size),
         ));
     }
-    let (owner_id, parent_id) =
-        writable_target(&app, &s.user, row.parent_id, Some(row.owner_id)).await?;
+    let (owner_id, parent_id) = match who {
+        Uploader::User(u) => writable_target(&app, u, row.parent_id, Some(row.owner_id)).await?,
+        Uploader::Link(l) => links::upload_target(&app, l, row.parent_id).await?,
+    };
     if owner_id != row.owner_id {
         return Err(AppError::forbidden());
     }
@@ -405,7 +488,11 @@ pub async fn complete(
     };
 
     app.storage.commit_upload(id).await?;
-    let result = finish(&app, &s, &row, owner_id, parent_id, &name, replace).await;
+    let created_by = match who {
+        Uploader::User(u) => Some(u.id),
+        Uploader::Link(_) => None,
+    };
+    let result = finish(&app, created_by, &row, owner_id, parent_id, &name, replace).await;
     let (item_id, old_versions) = match result {
         Ok(v) => v,
         Err(e) => {
@@ -427,20 +514,20 @@ pub async fn complete(
     };
     audit::record(
         &app.db,
-        Actor::User(&s.user),
-        &client,
+        who.actor(),
+        client,
         action,
         &name,
         Outcome::Ok,
-        json!({"id": item_id, "size": row.size}),
+        json!({"id": item_id, "size": row.size, "link": row.link_id}),
     )
     .await;
-    Ok(Json(get_item(&app, item_id).await?))
+    get_item(&app, item_id).await
 }
 
 async fn finish(
     app: &AppState,
-    s: &Session,
+    created_by: Option<Uuid>,
     row: &UploadRow,
     owner_id: Uuid,
     parent_id: Option<Uuid>,
@@ -473,7 +560,7 @@ async fn finish(
         .bind(row.size)
         .bind(&row.dek_wrapped)
         .bind(&row.nonce_prefix)
-        .bind(s.user.id)
+        .bind(created_by)
         .execute(&mut *tx)
         .await?;
     sqlx::query(
@@ -497,14 +584,19 @@ pub async fn cancel(
     Extension(s): Extension<Session>,
     Path(id): Path<Uuid>,
 ) -> AppResult<StatusCode> {
-    let _busy = Busy::take(&app, id)?;
-    own_upload(&app, &s, id).await?;
+    discard(&app, Uploader::User(&s.user), id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn discard(app: &AppState, who: Uploader<'_>, id: Uuid) -> AppResult<()> {
+    let _busy = Busy::take(app, id)?;
+    own_upload(app, who, id).await?;
     sqlx::query("DELETE FROM uploads WHERE id = $1")
         .bind(id)
         .execute(&app.db)
         .await?;
     app.storage.remove_upload(id).await;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(())
 }
 
 #[cfg(test)]
