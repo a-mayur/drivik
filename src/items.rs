@@ -11,8 +11,10 @@ use axum::http::header::{
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
+use futures_util::TryStreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use uuid::Uuid;
 
 use crate::access::{Access, Role, access};
@@ -20,7 +22,8 @@ use crate::app::AppState;
 use crate::audit::{self, Actor, Client, Outcome};
 use crate::auth::{Session, User};
 use crate::error::{AppError, AppResult};
-use crate::storage::decrypt_range;
+use crate::marks::note_used;
+use crate::storage::{decrypt_range, private_file};
 
 pub const ITEM_SELECT: &str = "SELECT i.id, i.owner_id, u.display_name AS owner_name, i.parent_id, i.kind, i.name, i.size, \
      i.created_at, i.updated_at, i.trashed_at FROM items i JOIN users u ON u.id = i.owner_id";
@@ -195,7 +198,8 @@ async fn path_of(
         .collect())
 }
 
-async fn note_admin_access(
+#[allow(clippy::too_many_arguments)]
+pub async fn note_admin_access(
     app: &AppState,
     user: &User,
     client: &Client,
@@ -203,6 +207,7 @@ async fn note_admin_access(
     owner_id: Uuid,
     what: &str,
     target: &str,
+    id: Option<Uuid>,
 ) {
     if found.admin_override {
         audit::record(
@@ -212,7 +217,7 @@ async fn note_admin_access(
             "admin.access",
             target,
             Outcome::Ok,
-            json!({"what": what, "owner": owner_id}),
+            json!({"what": what, "owner": owner_id, "id": id}),
         )
         .await;
     }
@@ -276,7 +281,11 @@ pub async fn list(
         || format!("{}:/", owner.display_name),
         |f| format!("{}:{}", owner.display_name, f.name),
     );
-    note_admin_access(&app, user, &client, found, owner_id, "list", &target).await;
+    let folder_id = folder.as_ref().map(|f| f.id);
+    note_admin_access(
+        &app, user, &client, found, owner_id, "list", &target, folder_id,
+    )
+    .await;
     Ok(Json(Listing {
         can_write: found.role >= Role::Editor && user.has_drive() && role != "readonly",
         role: found.role,
@@ -687,7 +696,19 @@ pub struct SearchHit {
     #[serde(flatten)]
     item: Item,
     parent_name: Option<String>,
+    can_write: bool,
 }
+
+/// A user's own items and those shared with them. Add conditions with AND; `$1` is the user.
+/// `can_write` follows the rules in `access::access`. A parent folder is named only if the user can open it.
+pub const HIT_SELECT: &str = "WITH RECURSIVE shared AS (SELECT item_id AS id, role = 'editor' AS editor FROM grants WHERE user_id = $1 \
+     UNION SELECT i.id, shared.editor FROM items i JOIN shared ON i.parent_id = shared.id) \
+     SELECT i.id, i.owner_id, u.display_name AS owner_name, i.parent_id, i.kind, i.name, i.size, i.created_at, i.updated_at, \
+     i.trashed_at, CASE WHEN i.owner_id = $1 OR p.id IN (SELECT id FROM shared) THEN p.name END AS parent_name, \
+     u.role <> 'readonly' AND me.role <> 'readonly' \
+     AND (i.owner_id = $1 OR me.role = 'admin' OR i.id IN (SELECT id FROM shared WHERE editor)) AS can_write \
+     FROM items i JOIN users u ON u.id = i.owner_id JOIN users me ON me.id = $1 LEFT JOIN items p ON p.id = i.parent_id \
+     WHERE (i.owner_id = $1 OR i.id IN (SELECT id FROM shared)) AND i.trashed_at IS NULL";
 
 pub fn like_pattern(q: &str) -> String {
     let escaped = q
@@ -706,14 +727,9 @@ pub async fn search(
     if term.is_empty() {
         return Ok(Json(Vec::new()));
     }
-    let hits: Vec<SearchHit> = sqlx::query_as(
-        "WITH RECURSIVE shared AS (SELECT item_id AS id FROM grants WHERE user_id = $1 \
-         UNION SELECT i.id FROM items i JOIN shared ON i.parent_id = shared.id) \
-         SELECT i.id, i.owner_id, u.display_name AS owner_name, i.parent_id, i.kind, i.name, i.size, i.created_at, i.updated_at, \
-         i.trashed_at, p.name AS parent_name FROM items i JOIN users u ON u.id = i.owner_id LEFT JOIN items p ON p.id = i.parent_id \
-         WHERE (i.owner_id = $1 OR i.id IN (SELECT id FROM shared)) AND i.trashed_at IS NULL \
-         AND lower(i.name) LIKE $2 ESCAPE '\\' ORDER BY i.kind DESC, lower(i.name) LIMIT 200",
-    )
+    let hits: Vec<SearchHit> = sqlx::query_as(&format!(
+        "{HIT_SELECT} AND lower(i.name) LIKE $2 ESCAPE '\\' ORDER BY i.kind DESC, lower(i.name) LIMIT 200"
+    ))
     .bind(s.user.id)
     .bind(like_pattern(term))
     .fetch_all(&app.db)
@@ -753,6 +769,21 @@ pub fn parse_range(header: Option<&HeaderValue>, size: u64) -> Result<Option<(u6
     Ok(Some((start, end)))
 }
 
+/// The part of a file a request asks for, or the 416 response to send back.
+pub fn requested_range(
+    headers: &HeaderMap,
+    size: u64,
+) -> Result<Option<(u64, u64)>, Box<Response>> {
+    parse_range(headers.get(RANGE), size).map_err(|()| {
+        let mut response = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+        response.headers_mut().insert(
+            CONTENT_RANGE,
+            HeaderValue::from_str(&format!("bytes */{size}")).expect("ascii"),
+        );
+        Box::new(response)
+    })
+}
+
 pub fn content_disposition(name: &str) -> HeaderValue {
     let ascii: String = name
         .chars()
@@ -783,18 +814,12 @@ pub async fn download(
         return Err(AppError::not_found());
     }
     let file = open_file(&app, id).await?;
-    let range = match parse_range(headers.get(RANGE), file.size) {
-        Ok(r) => r,
-        Err(()) => {
-            let mut response = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
-            response.headers_mut().insert(
-                CONTENT_RANGE,
-                HeaderValue::from_str(&format!("bytes */{}", file.size)).expect("ascii"),
-            );
-            return Ok(response);
-        }
+    let range = match requested_range(&headers, file.size) {
+        Ok(range) => range,
+        Err(refused) => return Ok(*refused),
     };
     if range.is_none_or(|(start, _)| start == 0) {
+        note_used(&app, s.user.id, id).await?;
         audit::record(
             &app.db,
             Actor::User(&s.user),
@@ -813,6 +838,7 @@ pub async fn download(
             item.owner_id,
             "download",
             &item.name,
+            Some(id),
         )
         .await;
     }
@@ -847,17 +873,46 @@ impl OpenFile {
             end,
         )
     }
+
+    /// Decrypts `parts` (first and last byte of each) into a new file that only the server can read.
+    /// Bytes between the parts stay zero.
+    pub async fn write_plaintext(
+        &self,
+        app: &AppState,
+        path: &std::path::Path,
+        parts: &[(u64, u64)],
+    ) -> std::io::Result<()> {
+        let mut out = tokio::fs::File::from_std(private_file(path)?);
+        for &(start, end) in parts {
+            out.seek(std::io::SeekFrom::Start(start)).await?;
+            let mut stream = std::pin::pin!(self.stream(app, start, end));
+            while let Some(bytes) = stream.try_next().await? {
+                out.write_all(&bytes).await?;
+            }
+        }
+        out.flush().await
+    }
 }
 
+/// The current version of file `id`.
 pub async fn open_file(app: &AppState, id: Uuid) -> AppResult<OpenFile> {
-    let row: (Uuid, i64, Vec<u8>, Vec<u8>) = sqlx::query_as(
-        "SELECT v.id, v.size, v.dek_wrapped, v.nonce_prefix FROM versions v JOIN items i ON i.current_version_id = v.id WHERE i.id = $1",
-    )
-    .bind(id)
-    .fetch_optional(&app.db)
-    .await?
-    .ok_or_else(AppError::not_found)?;
-    let (version_id, size, wrapped, prefix) = row;
+    let version: Option<Uuid> =
+        sqlx::query_scalar("SELECT current_version_id FROM items WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&app.db)
+            .await?
+            .flatten();
+    open_version(app, version.ok_or_else(AppError::not_found)?).await
+}
+
+pub async fn open_version(app: &AppState, version_id: Uuid) -> AppResult<OpenFile> {
+    let row: (i64, Vec<u8>, Vec<u8>) =
+        sqlx::query_as("SELECT size, dek_wrapped, nonce_prefix FROM versions WHERE id = $1")
+            .bind(version_id)
+            .fetch_optional(&app.db)
+            .await?
+            .ok_or_else(AppError::not_found)?;
+    let (size, wrapped, prefix) = row;
     let key = app
         .master
         .open_file_key(version_id, &wrapped, &prefix)

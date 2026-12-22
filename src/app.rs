@@ -16,7 +16,19 @@ pub struct Settings {
     pub session_idle_hours: i32,
     pub link_max_days: i32,
     pub link_password_required: bool,
+    pub shrink_enabled: bool,
+    pub shrink_default_level: String,
+    pub original_policy: String,
+    pub original_keep_days: i32,
+    pub strip_metadata: bool,
+    pub shrink_generic_zstd: bool,
+    pub shrink_workers: i32,
+    pub hw_accel: String,
 }
+
+pub const SETTINGS_SELECT: &str = "SELECT trash_days, audit_days, session_idle_hours, link_max_days, link_password_required, \
+     shrink_enabled, shrink_default_level, original_policy, original_keep_days, strip_metadata, shrink_generic_zstd, \
+     shrink_workers, hw_accel FROM settings WHERE id = 1";
 
 impl Settings {
     pub fn validate(&self) -> Result<(), String> {
@@ -30,7 +42,19 @@ impl Settings {
         check("trash_days", self.trash_days, 1, 365)?;
         check("audit_days", self.audit_days, 30, 3650)?;
         check("session_idle_hours", self.session_idle_hours, 1, 168)?;
-        check("link_max_days", self.link_max_days, 1, 365)
+        check("link_max_days", self.link_max_days, 1, 365)?;
+        check("original_keep_days", self.original_keep_days, 1, 365)?;
+        check("shrink_workers", self.shrink_workers, 1, 6)?;
+        if !crate::shrink::LEVELS.contains(&self.shrink_default_level.as_str()) {
+            return Err("shrink_default_level must be low, medium, high or extra.".into());
+        }
+        if !["keep", "replace", "keep_days"].contains(&self.original_policy.as_str()) {
+            return Err("original_policy must be keep, replace or keep_days.".into());
+        }
+        if crate::shrink::parse_hw(&self.hw_accel).is_none() {
+            return Err("hw_accel must be off, vaapi, qsv or nvenc.".into());
+        }
+        Ok(())
     }
 }
 
@@ -45,6 +69,9 @@ pub struct App {
     pub login_attempts: Mutex<HashMap<String, (u32, Instant)>>,
     pub busy_uploads: Mutex<HashSet<Uuid>>,
     pub link_attempts: Mutex<HashMap<String, (u32, Instant)>>,
+    pub shrink: crate::shrink::Shrinker,
+    pub renderers: Arc<tokio::sync::Semaphore>,
+    pub previews_seen: Mutex<HashMap<String, (u32, Instant)>>,
 }
 
 pub type AppState = Arc<App>;

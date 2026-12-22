@@ -25,7 +25,7 @@ do, and records everything that happens. Files are encrypted on disk, and the se
 It runs as a single container next to PostgreSQL, works on a plain Docker host or on Unraid, and is built for
 around ten users and terabytes of data on modest hardware.
 
-> **Status: v0.2 (Sharing).** File shrinking, previews, WebDAV and version history are on the
+> **Status: v0.4 (Browse).** WebDAV and version history are on the
 > [roadmap](#roadmap). Sign-in is password-only, so keep Drivik on your LAN or behind a VPN, and expose only share
 > links to the internet if you need them. See [Security](#security).
 
@@ -41,6 +41,7 @@ around ten users and terabytes of data on modest hardware.
 - [Install on Unraid](#install-on-unraid)
 - [First start](#first-start)
 - [Managing users](#managing-users)
+- [Shrinking](#shrinking)
 - [Configuration](#configuration)
 - [HTTPS and certificates](#https-and-certificates)
 - [Backups and restore](#backups-and-restore)
@@ -64,7 +65,11 @@ around ten users and terabytes of data on modest hardware.
 - Resumable uploads in 8 MiB pieces. A dropped connection resumes where it stopped, and a file of any size works.
 - Name clashes ask you what to do: replace, keep both (`photo (1).jpg`) or skip.
 - Downloads with HTTP range support, so large videos can seek and interrupted downloads can resume.
-- Rename, move, details panel and filename search.
+- Thumbnails for pictures, PDFs and videos, made the first time you look and kept encrypted.
+- Previews in the browser: pictures, PDF pages, videos, music, and text and code files.
+- **Recent** (files you opened, downloaded or uploaded) and **Starred**, including files shared with you.
+- Rename, move, filename search, and a details panel with the file's activity: who opened, changed or shared it.
+- Keyboard shortcuts. Press `?` to see them.
 - Trash with restore. Restoring a folder brings back everything inside it. Trash empties itself after a set number of days.
 - See and sign out your other signed-in devices. Change your own password.
 
@@ -74,11 +79,20 @@ around ten users and terabytes of data on modest hardware.
   delete and share). Sharing a folder shares everything inside it.
 - You pick people by their exact username, so nobody can browse a list of every account.
 - **Shared with me** lists what others shared with you, with a badge for new shares.
-- **Share links** for people without an account: download, edit (upload, rename and delete inside a folder) or file
+- **Share links** for people without an account: view only, download, edit (upload, rename and delete inside a folder) or file
   drop (upload only, the folder's contents stay hidden). Every link has an expiry, and can have a password and a
   download limit.
 - **Every link needs admin approval** before it works, including links an admin asks for. Changing a link sends it
   for approval again.
+
+**Shrinking**
+
+- Make photos, videos and PDFs smaller, in their own format, with [Minifold](https://github.com/a-mayur/minifold)'s
+  engines built in. Pick **Shrink after upload** and a level in the **+** menu, or choose **Shrink…** in a file's menu.
+  Nothing is shrunk unless someone asks.
+- Four levels, from Low (full quality for most files) to Extra. Metadata such as GPS location can be removed on the way.
+- The original is kept for 30 days by default, so you can download it or restore it from the details panel.
+- Optional GPU video encoding (Intel or AMD with VA-API, NVIDIA with NVENC).
 
 **Admin portal**
 
@@ -86,13 +100,15 @@ around ten users and terabytes of data on modest hardware.
 - Users: add, edit, disable, reset password (a temporary password the user must change), see and end sessions.
 - Three roles: **Admin** (everything), **User** (own drive and sharing), **Read-only** (only what is shared with them,
   view and download).
-- Open any user's drive. Every folder an admin opens and every file an admin downloads there is written to the audit log.
-- Audit log: sign-ins, failed sign-ins, lockouts, uploads, downloads, moves, deletes, admin actions and settings changes.
+- Open any user's drive. Every folder an admin opens and every file an admin opens or downloads there is written to the
+  audit log. Thumbnails are off there.
+- Audit log: sign-ins, failed sign-ins, lockouts, uploads, previews, downloads, moves, deletes, admin actions and settings changes.
   Filter by person, action, result and date, and export to CSV.
 - Access: everything shared between users, with a button to manage each share, and new shared folders.
 - Links: the approval queue (with the path, the reason and how many files a link exposes), active links and history.
-- Settings: trash retention, audit retention, idle sign-out time, the longest link expiry and whether links need a
-  password.
+- Jobs: files waiting to be shrunk, being shrunk and finished, with cancel and retry.
+- Settings: trash retention, audit retention, idle sign-out time, the longest link expiry, whether links need a
+  password, and shrinking.
 
 **Privacy and security**
 
@@ -106,7 +122,8 @@ around ten users and terabytes of data on modest hardware.
 
 **Operations**
 
-- One static web app embedded in one Rust binary. The image is about 50 MB.
+- One static web app embedded in one Rust binary. The image is about 270 MB to download and 1 GB on disk, most of it
+  the programs that shrink files and draw previews (FFmpeg, libvips, Ghostscript and others).
 - Multi-arch images for `linux/amd64` and `linux/arm64`.
 - Runs as a non-root user. Health check built in.
 - Uses your existing PostgreSQL 15+ or a bundled PostgreSQL container.
@@ -128,6 +145,10 @@ around ten users and terabytes of data on modest hardware.
 | ![Share dialog](docs/screenshots/24-share-dialog.png) **Share with people, see links** | ![Shared with me](docs/screenshots/25-shared-with-me.png) **Shared with me** |
 | ![Request a link](docs/screenshots/26-request-link.png) **Ask for a share link** | ![Link approval](docs/screenshots/27-link-approval.png) **Admins approve every link** |
 | ![Public link](docs/screenshots/28-public-link.png) **What a visitor sees** | ![Access](docs/screenshots/29-admin-access.png) **Everything shared, in one place** |
+| ![Shrunk file](docs/screenshots/30-shrunk-details.png) **A shrunk file, with its original kept** | ![Jobs](docs/screenshots/31-jobs.png) **Shrink jobs** |
+| ![Picture preview](docs/screenshots/32-preview-picture.png) **Pictures open in the browser** | ![PDF preview](docs/screenshots/33-preview-pdf.png) **PDFs too, page by page** |
+| ![Recent](docs/screenshots/34-recent.png) **Recent files** | ![Activity](docs/screenshots/35-activity.png) **Who did what with a file** |
+| ![View-only link](docs/screenshots/36-view-only-link.png) **A view-only link has no download button** | |
 
 ## How it works
 
@@ -135,10 +156,12 @@ around ten users and terabytes of data on modest hardware.
  Browser ──HTTPS──▶ Drivik (Rust, axum)
                      │  ├─ web app (Lit, embedded in the binary)
                      │  ├─ REST API  /api/v1
-                     │  └─ background jobs: trash, stale uploads, sessions, audit retention, orphan sweep
+                     │  ├─ thumbnails and previews (libvips, Ghostscript, FFmpeg)
+                     │  ├─ shrink worker (Minifold engines; FFmpeg, libvips, qpdf, Ghostscript, pngquant, gifsicle)
+                     │  └─ background jobs: trash, stale uploads, sessions, audit retention, kept originals, orphan sweep
                      │
                      ├──▶ PostgreSQL   users, sessions, folders, file metadata, wrapped file keys, audit log
-                     ├──▶ /data        encrypted file contents (blobs/aa/bb/<id>)
+                     ├──▶ /data        encrypted file contents (blobs/aa/bb/<id>) and previews (thumbs/aa/bb/<id>)
                      └──▶ /config      master.key, tls/cert.pem, tls/key.pem
 ```
 
@@ -150,14 +173,22 @@ around ten users and terabytes of data on modest hardware.
   with `/data`, the database **and** `master.key` can read everything, so keep backups of the key separate.
 - **Uploads** are written to `/data/uploads` as sealed chunks, then moved into place in one step when complete.
   Unfinished uploads are removed after 24 hours.
+- **Shrinking** needs the file as plain bytes, because the programs it runs cannot read encrypted files. Drivik
+  decrypts the file into `/data/tmp/<job>` (readable only by Drivik), shrinks it there, encrypts the result as a new
+  version, and deletes the folder. `/data/tmp` is also emptied on every start. A file is in plain text on disk only
+  while its job runs.
+- **Thumbnails and previews** work the same way: the file is decrypted into `/data/tmp`, drawn as a WebP picture, and
+  the folder is deleted. The picture is stored encrypted under a key of its own, without the original's GPS and camera
+  data. When the file goes, that key goes with it. Videos, music and text are not converted: they are decrypted as they
+  are sent.
 
 ## Requirements
 
 | | |
 |---|---|
 | CPU | x86_64 or ARM64 |
-| Memory | 256 MB for Drivik, plus PostgreSQL |
-| Disk | Space for your files, plus 256 MB free space that Drivik keeps in reserve |
+| Memory | 256 MB for Drivik, plus PostgreSQL. Shrinking a video can use 1 to 2 GB more. A preview usually needs a few hundred MB, and at most 2 GB for a very large picture; two are drawn at once. |
+| Disk | Space for your files, plus 256 MB free space that Drivik keeps in reserve. Shrinking a file needs three times its size free while it runs. |
 | Database | PostgreSQL **15 or newer** with the `pg_trgm` extension available (it ships with PostgreSQL) |
 | Docker | Docker Engine with Compose v2.20 or newer, or Unraid 6.12 / 7.x |
 | Browser | Current Chrome, Edge, Firefox or Safari |
@@ -337,12 +368,16 @@ access that comes from a parent folder is shown, and is changed on that folder.
 
 | Access | Visitors can | For |
 |---|---|---|
+| View only | open files in the browser, with no download button | files and folders |
 | Download | open and download | files and folders |
 | Edit | download, upload, rename and delete inside | folders |
 | File drop | upload only; they cannot see what is in the folder | folders |
 
-Each link has an expiry (at most 30 days unless the admin changes it), an optional password and an optional download
-limit. A download counts when it starts, even if the visitor stops it, and link downloads always send the whole file. Visitors' uploads never
+**View only is not copy protection.** The browser has to receive what it shows, so someone determined can still save
+it. Pictures and PDFs are sent as preview pictures, but videos, music and text are sent as they are.
+
+Each link has an expiry (at most 30 days unless the admin changes it) and an optional password. Download and edit
+links can also have a download limit; such a link has no previews, because a preview would not count. A download counts when it starts, even if the visitor stops it, and link downloads always send the whole file. Visitors' uploads never
 replace existing files; a clash gets a numbered name. Deleting through an edit link moves items to the owner's trash.
 
 **Approval.** A new link waits under **Admin → Links** until an admin approves or rejects it. The queue shows the
@@ -368,6 +403,86 @@ location / { return 404; }
 
 With this in place, the sign-in page and the rest of the API stay unreachable from outside.
 
+## Previews
+
+Double-click a file, or press Enter on it, to open it in the browser. On a phone, tap it.
+
+| Files | What you see |
+|---|---|
+| JPEG, PNG, GIF, WebP, HEIC, AVIF, TIFF | the picture, up to 2000 pixels; animations show their first frame |
+| PDF | every page, as pictures |
+| MP4, MOV, WebM, MKV, AVI and other videos | the original file in the browser's player |
+| MP3, M4A, OGG, Opus, WAV, FLAC, AAC | the browser's player |
+| Text, Markdown, CSV, code and configuration files | the first megabyte, as plain text |
+
+- Browsers play H.264 MP4 and WebM. Many can't play other formats, such as MKV, AVI or HEVC. Drivik then says so and
+  offers the download. It does not convert videos.
+- Pictures and PDFs over 256 MB, and SVG and camera RAW files, have no preview. Nor do files that need more than
+  60 seconds or 2 GB of memory to draw; Drivik tries those again a day later.
+- The first visit to a folder full of new photos fills in over a few seconds. After that, thumbnails come from disk.
+- Opening a file is written to the audit log once per person and file every 15 minutes.
+- **Recent** and **Starred** are your own; nobody else sees them.
+- The activity in the details panel is visible to the owner, editors and admins, not to viewers. It never shows IP
+  addresses, and it goes back as far as the audit log is kept. A folder's activity covers the folder itself, and what
+  link visitors did inside it.
+
+| Key | Action |
+|---|---|
+| `/` | Search |
+| Arrow keys, `Enter` | Move between items, open |
+| `S` | Add or remove a star |
+| `I` | Show or hide details |
+| `F2`, `Delete` | Rename, move to trash |
+| `N`, `U` | New folder, upload files |
+| `←` `→`, `Esc` | Previous or next file in a preview, close |
+| `?` | The list of shortcuts |
+
+## Shrinking
+
+**Shrink a file.** In the **+** menu, set **Shrink after upload** to a level, then upload. The choice is remembered
+on that browser until you set it back to **Off**. To shrink a file that is already stored, open its menu and choose
+**Shrink…**. Owners and editors can shrink; the file's details panel shows the progress and the result.
+
+| Level | Photos | PDFs | Videos |
+|---|---|---|---|
+| Low | Lossless, or JPEG quality 90 | Lossless | Near the original quality |
+| Medium | Slightly lower quality | Images down to 300 dpi | Smaller, still good on a TV |
+| High | Noticeably smaller | Images down to 150 dpi | For phones and laptops |
+| Extra | Smallest | Images down to 72 dpi | At most 720p |
+
+Minifold's [level table](https://github.com/a-mayur/minifold#what-each-level-does) has the exact settings per format.
+
+- A file is replaced by its shrunk copy only when the copy is smaller. Otherwise the job ends as **Kept** and nothing
+  changes.
+- Files Minifold has no shrinker for (documents, archives, audio) are kept as they are, unless the admin turns on
+  **Shrink other files into .zst**. A `.zst` file must be unpacked before it can be opened.
+- Some formats change their extension (BMP becomes PNG), and the file is renamed to match.
+- If the file is changed, moved to the trash or replaced while it waits, or its owner is moved to Read-only, the job
+  ends without changing anything.
+- A shrunk file cannot be shrunk again. Restore the original first.
+
+**Originals.** The admin chooses what happens to the original once the shrunk copy is ready: keep it for a number of
+days (30 by default), keep it, or delete it at once. While an original is kept, the details panel offers
+**Original** (download it) and **Restore original** (make it current again and delete the shrunk copy). Kept
+originals count toward disk use.
+
+**Jobs.** **Admin → Jobs** lists files waiting, being shrunk and finished, with who asked and the sizes before and
+after. Waiting and running jobs can be cancelled, failed and cancelled ones retried. Jobs left running when Drivik
+stops start again on the next start.
+
+**GPU video encoding.** Drivik tests each GPU encoder at startup, and **Admin → Settings** offers only those that
+work. The default is the CPU, which makes smaller files; a GPU is much faster.
+
+- **Docker Compose, Intel or AMD:** uncomment the `devices` and `group_add` lines in `docker-compose.yml`, and set
+  `DRIVIK_RENDER_GID` in `.env` to the output of `stat -c %g /dev/dri/renderD128`.
+- **Unraid, Intel or AMD:** set **GPU** to `/dev/dri` (advanced view). If no encoder appears in the settings, add
+  `--group-add=GID` to Extra Parameters, with the GID from `ls -n /dev/dri`.
+- **NVIDIA:** see Minifold's [hardware video encoding](https://github.com/a-mayur/minifold#hardware-video-encoding)
+  notes.
+
+If the chosen encoder is missing at the next start, the overview shows a warning and video jobs fail until another
+one is picked. Drivik never switches to the CPU on its own.
+
 ## Configuration
 
 All settings are environment variables. The Compose file reads them from `.env`.
@@ -386,12 +501,13 @@ Compose-only variables in `.env`:
 
 | Variable | Default | Description |
 |---|---|---|
-| `DRIVIK_VERSION` | `latest` | Image tag, for example `0.2.0`. |
+| `DRIVIK_VERSION` | `latest` | Image tag, for example `0.4.0`. |
 | `DRIVIK_PORT` | `8443` | Port on the host. |
 | `DRIVIK_UID`, `DRIVIK_GID` | `1000` | User and group Drivik runs as. They must own the files and config folders. |
 | `DRIVIK_FILES_PATH` | `./drivik-data/files` | Host folder for `/data`. |
 | `DRIVIK_CONFIG_PATH` | `./drivik-data/config` | Host folder for `/config`. |
 | `DRIVIK_POSTGRES_PATH` | `./drivik-data/postgres` | Host folder for the bundled database. |
+| `DRIVIK_RENDER_GID` | *(empty)* | Group of `/dev/dri/renderD128`, for GPU video encoding. |
 | `COMPOSE_PROFILES` | `db` | Remove it to use your own PostgreSQL. |
 | `POSTGRES_PASSWORD` | *(set it)* | Password for the bundled database. |
 
@@ -402,6 +518,14 @@ In-app settings (**Admin**, then **Settings**):
 | Keep trash for | 30 days | 1 to 365 days |
 | Keep audit log for | 365 days | 30 to 3650 days |
 | Sign out after inactivity | 12 hours | 1 to 168 hours. Sessions also end after 7 days. |
+| Allow shrinking | On | |
+| Default level | Low | Low, Medium, High or Extra |
+| Originals | Keep for a while | Keep for a while, Keep, Delete |
+| Keep originals for | 30 days | 1 to 365 days |
+| Remove metadata | On | |
+| Shrink other files into .zst | Off | |
+| Files at a time | 1 | 1 to 6 |
+| Hardware video encoding | Off | The encoders found at startup |
 
 ## HTTPS and certificates
 
@@ -459,7 +583,8 @@ To restore: stop Drivik, restore `/data` and `/config/master.key`, restore the d
 (`pg_restore -U drivik -d drivik --clean drivik-YYYY-MM-DD.dump`), then start Drivik. If the key does not match the
 database, Drivik stops with `master.key does not match this database` instead of starting.
 
-`/data/uploads` only holds unfinished uploads and does not need a backup.
+`/data/uploads` only holds unfinished uploads and does not need a backup. `/data/thumbs`
+holds thumbnails and previews, and does not need one either: missing ones are drawn again after the next start.
 
 ## Upgrading
 
@@ -470,7 +595,7 @@ docker compose pull && docker compose up -d
 ```
 
 On Unraid, click **Check for Updates** on the Docker tab, then **Apply Update**. Database changes run automatically on
-start. To stay on one version, set `DRIVIK_VERSION` (Compose) or the image tag (Unraid) to a release such as `0.2.0`.
+start. To stay on one version, set `DRIVIK_VERSION` (Compose) or the image tag (Unraid) to a release such as `0.4.0`.
 
 ## Security
 
@@ -487,7 +612,12 @@ start. To stay on one version, set `DRIVIK_VERSION` (Compose) or the image tag (
 
 ## Building from source
 
-You need Node.js 22, a current stable Rust toolchain (edition 2024) and PostgreSQL 15+ for running it.
+You need Node.js 22, Rust (the version in `rust-toolchain.toml` is installed for you by `rustup`), `nasm` and
+PostgreSQL 15+ for running it. Drivik refuses to start without the programs that shrink files and draw previews. On Debian or Ubuntu:
+
+```bash
+sudo apt-get install nasm pngquant gifsicle libvips-tools qpdf ghostscript ffmpeg libheif-plugin-x265 libheif-plugin-libde265 libheif-plugin-aomenc libheif-plugin-dav1d
+```
 
 ```bash
 git clone https://github.com/a-mayur/drivik.git && cd drivik
@@ -508,6 +638,9 @@ Run it against a local database:
 ```bash
 DRIVIK_DATABASE_URL=postgres://drivik:password@127.0.0.1:5432/drivik DRIVIK_DATA_DIR=./dev/data DRIVIK_CONFIG_DIR=./dev/config ./target/release/drivik
 ```
+
+When you run Drivik without Docker, also set `TMPDIR` to the full path of the data folder's `tmp` folder. The image
+does this. Some of the programs Drivik runs write their own temporary files there, with file contents in them.
 
 Build the image:
 
@@ -542,6 +675,13 @@ src/            Rust server
   auth.rs       sessions, sign-in, CSRF, password rules
   items.rs      folders, files, trash, search, downloads
   uploads.rs    resumable uploads
+  access.rs     who may do what with an item
+  shares.rs     sharing with people
+  links.rs      share links and their approval
+  previews.rs   thumbnails and previews
+  marks.rs      starred and recent
+  activity.rs   a file's activity
+  shrink.rs     shrink jobs
   admin.rs      users, overview, settings, audit log
   crypto.rs     master key, file keys, chunk sealing
   storage.rs    blob and upload files on disk
@@ -564,11 +704,11 @@ Releases are built only when a version tag is pushed. Nothing runs on ordinary p
 2. Tag and push:
 
    ```bash
-   git tag -a v0.2.0 -m "Drivik v0.2.0"
+   git tag -a v0.4.0 -m "Drivik v0.4.0"
    ```
 
    ```bash
-   git push origin v0.2.0
+   git push origin v0.4.0
    ```
 
 The [Release workflow](.github/workflows/release.yml) then:
@@ -609,14 +749,20 @@ cookie set by `POST /api/v1/auth/login`.
 | `GET /api/v1/items/{id}`, `GET /api/v1/items/{id}/content` | Details, download (supports `Range`) |
 | `POST /api/v1/items/{id}/rename`, `/move`, `/trash`, `/restore`, `DELETE /api/v1/items/{id}` | Change, trash, restore, delete forever |
 | `GET /api/v1/trash`, `POST /api/v1/trash/empty` | Trash |
-| `GET /api/v1/search?q=` | Filename search |
+| `GET /api/v1/search?q=`, `GET /api/v1/recent`, `GET /api/v1/starred` | Filename search, your recent and starred items |
+| `GET /api/v1/items/{id}/thumbnail` | A WebP thumbnail, or 404 if the file has none |
+| `GET /api/v1/items/{id}/preview/info`, then `/preview/{page}`, `/preview/stream` or `/preview/text` | How to show a file, then a page as WebP, the original for a player (supports `Range`), or text |
+| `PUT` and `DELETE /api/v1/items/{id}/star` | Add or remove a star |
+| `GET /api/v1/items/{id}/activity` | What happened to an item (owner, editors and admins) |
 | `POST /api/v1/uploads`, `PUT /api/v1/uploads/{id}` (header `Upload-Offset`), `POST /api/v1/uploads/{id}/complete` | Resumable upload |
+| `GET /api/v1/shrink/options`, `GET` and `POST /api/v1/items/{id}/shrink` | Whether shrinking is on, a file's latest job, ask to shrink (`{"level": "medium"}`) |
+| `GET /api/v1/items/{id}/original`, `POST /api/v1/items/{id}/original/restore` | Download or restore a shrunk file's original |
 | `GET /api/v1/users/lookup?username=` | Find one active user by exact username |
 | `GET /api/v1/items/{id}/shares`, `PUT` and `DELETE /api/v1/items/{id}/shares/{user_id}` | People with access |
 | `GET /api/v1/shared`, `GET /api/v1/shared/unseen` | Shared with me, and the count of new shares |
 | `GET` and `POST /api/v1/items/{id}/links`, `PATCH` and `DELETE /api/v1/links/{id}` | Request, change and turn off links |
 | `/api/v1/s/{token}/...` | The public link API used by the link page (no account) |
-| `/api/v1/admin/...` | Overview, users, sessions, access, link approvals, settings, audit log and `audit.csv` (admins only) |
+| `/api/v1/admin/...` | Overview, users, sessions, access, link approvals, shrink jobs, settings, audit log and `audit.csv` (admins only) |
 | `GET /healthz` | Liveness check |
 
 ## Troubleshooting
@@ -631,6 +777,8 @@ cookie set by `POST /api/v1/auth/login`.
 | Browser warns about the certificate | Expected with the self-signed certificate. Trust `/config/tls/cert.pem`, or use your own certificate. |
 | `Request blocked: it did not come from the Drivik web app.` | A reverse proxy changed the `Host` header. Pass the original `Host` through. |
 | The setup page does not appear | An admin already exists. Sign in instead. |
+| `Missing programs for shrinking: ...` at start | You are running the binary outside the image. Install the programs listed under [Building from source](#building-from-source). |
+| Video jobs fail with `HW_UNAVAILABLE` | The GPU encoder chosen in the settings was not found at start. Pass the GPU to the container again, or pick another encoder. |
 | A user is locked out | Lockouts end after 15 minutes. An admin can also reset the password. |
 
 ## Roadmap
@@ -638,9 +786,9 @@ cookie set by `POST /api/v1/auth/login`.
 | Version | Adds |
 |---|---|
 | v0.1 Core | Setup, sign-in, roles, users, folders, resumable uploads, downloads, encryption at rest, trash, search, audit log, TLS, Docker, Unraid. |
-| **v0.2 Sharing** | Share files and folders with other users (viewer or editor). Public links with expiry, password and download limits, each approved by an admin. **(this release)** |
-| v0.3 Shrink | Optional, per-folder shrinking of photos, videos and documents after upload. |
-| v0.4 Browse | Previews, thumbnails, recent and starred files, and preview-only share links. |
+| v0.2 Sharing | Share files and folders with other users (viewer or editor). Public links with expiry, password and download limits, each approved by an admin. |
+| v0.3 Shrink | Shrink photos, videos and PDFs on request, with the original kept for restore, a jobs page and GPU video encoding. |
+| **v0.4 Browse** | Thumbnails, previews, recent and starred files, file activity, keyboard shortcuts and view-only share links. **(this release)** |
 | v0.5 WebDAV | Mount your drive on desktop and phone, with per-device app passwords. |
 | v0.6 History | File versions and restore. |
 | v1.0 Hardening | Two-factor sign-in, external security review, stable API. |

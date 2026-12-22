@@ -16,6 +16,7 @@ use crate::crypto::{CHUNK, FileKey, SEALED_CHUNK, chunk_count, sealed_size};
 use crate::error::{AppError, AppResult};
 use crate::items::{Item, get_item, validate_name, writable_target};
 use crate::links::{self, LinkCtx};
+use crate::marks::note_used;
 
 const FREE_SPACE_RESERVE: u64 = 256 * 1024 * 1024;
 
@@ -95,7 +96,7 @@ pub fn numbered_name(name: &str, n: u32) -> String {
     }
 }
 
-async fn free_name(
+pub async fn free_name(
     app: &AppState,
     owner_id: Uuid,
     parent_id: Option<Uuid>,
@@ -522,6 +523,9 @@ pub async fn finish_upload(
         json!({"id": item_id, "size": row.size, "link": row.link_id}),
     )
     .await;
+    if let Uploader::User(u) = who {
+        note_used(&app, u.id, item_id).await?;
+    }
     get_item(&app, item_id).await
 }
 

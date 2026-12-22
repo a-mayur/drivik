@@ -7,9 +7,10 @@ use uuid::Uuid;
 use crate::app::AppState;
 use crate::audit::{self, Actor, Client, Outcome};
 use crate::items::delete_tree;
+use crate::storage::Known;
 
 const EVERY: Duration = Duration::from_secs(10 * 60);
-const ORPHAN_SWEEP_EVERY: u32 = 6 * 24;
+const DAILY: u32 = 6 * 24;
 const STALE_UPLOAD_HOURS: i32 = 24;
 
 pub async fn run(app: AppState) {
@@ -20,10 +21,10 @@ pub async fn run(app: AppState) {
         if let Err(e) = cleanup(&app).await {
             tracing::error!("cleanup failed: {e}");
         }
-        if round.is_multiple_of(ORPHAN_SWEEP_EVERY)
-            && let Err(e) = sweep_orphans(&app).await
+        if round.is_multiple_of(DAILY)
+            && let Err(e) = daily(&app).await
         {
-            tracing::error!("orphan sweep failed: {e}");
+            tracing::error!("daily cleanup failed: {e}");
         }
         round = round.wrapping_add(1);
     }
@@ -49,6 +50,30 @@ async fn cleanup(app: &AppState) -> Result<(), String> {
             "",
             Outcome::Ok,
             json!({"items": purged}),
+        )
+        .await;
+    }
+
+    // Originals kept after a shrink, once their time is up.
+    let originals: Vec<Uuid> = sqlx::query_scalar(
+        "DELETE FROM versions v WHERE v.keep_until < now() \
+         AND NOT EXISTS (SELECT 1 FROM items i WHERE i.current_version_id = v.id) RETURNING v.id",
+    )
+    .fetch_all(&app.db)
+    .await
+    .map_err(|e| e.to_string())?;
+    for id in &originals {
+        app.storage.remove_blob(*id).await;
+    }
+    if !originals.is_empty() {
+        audit::record(
+            &app.db,
+            Actor::System,
+            &Client::default(),
+            "original.purge",
+            "",
+            Outcome::Ok,
+            json!({"versions": originals.len()}),
         )
         .await;
     }
@@ -98,22 +123,42 @@ async fn cleanup(app: &AppState) -> Result<(), String> {
     Ok(())
 }
 
+async fn daily(app: &AppState) -> Result<(), String> {
+    reset_previews(app).await?;
+    sweep_orphans(app).await
+}
+
+/// Forgets pictures that could not be drawn, and those whose file is gone, as after a restore without
+/// /data/thumbs. They are drawn on the next look.
+async fn reset_previews(app: &AppState) -> Result<(), String> {
+    let drawn = ids(app, "SELECT id FROM previews WHERE dek_wrapped IS NOT NULL").await?;
+    let storage = app.storage.clone();
+    let lost: Vec<Uuid> = tokio::task::spawn_blocking(move || {
+        drawn
+            .into_iter()
+            .filter(|id| !storage.thumb_path(*id).exists())
+            .collect()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    sqlx::query("DELETE FROM previews WHERE dek_wrapped IS NULL OR id = ANY($1)")
+        .bind(lost)
+        .execute(&app.db)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 async fn sweep_orphans(app: &AppState) -> Result<(), String> {
-    let blobs: HashSet<Uuid> = sqlx::query_scalar("SELECT id FROM versions")
-        .fetch_all(&app.db)
-        .await
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .collect();
-    let uploads: HashSet<Uuid> = sqlx::query_scalar("SELECT id FROM uploads")
-        .fetch_all(&app.db)
-        .await
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .collect();
+    let known = Known {
+        blobs: ids(app, "SELECT id FROM versions").await?,
+        // Pictures of deleted files lose their row, and with it their key, at once. The file goes here.
+        thumbs: ids(app, "SELECT id FROM previews").await?,
+        uploads: ids(app, "SELECT id FROM uploads").await?,
+    };
     let storage = app.storage.clone();
     let removed = tokio::task::spawn_blocking(move || {
-        storage.sweep_orphans(&blobs, &uploads, Duration::from_secs(3600))
+        storage.sweep_orphans(&known, Duration::from_secs(3600))
     })
     .await
     .map_err(|e| e.to_string())?;
@@ -121,4 +166,12 @@ async fn sweep_orphans(app: &AppState) -> Result<(), String> {
         tracing::info!(removed, "deleted files that no database row refers to");
     }
     Ok(())
+}
+
+async fn ids(app: &AppState, query: &'static str) -> Result<HashSet<Uuid>, String> {
+    let rows: Vec<Uuid> = sqlx::query_scalar(query)
+        .fetch_all(&app.db)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(rows.into_iter().collect())
 }

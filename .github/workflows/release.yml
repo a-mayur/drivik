@@ -44,6 +44,9 @@ jobs:
           npm run check
           npm run build
 
+      - name: Build tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends nasm
+
       - name: Rust toolchain from rust-toolchain.toml
         run: rustup toolchain install
 
@@ -87,6 +90,12 @@ jobs:
         run: |
           npm ci
           npm run build
+
+      - name: Build tools and the programs shrinking runs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nasm pngquant gifsicle libvips-tools qpdf ghostscript ffmpeg \
+            libheif-plugin-x265 libheif-plugin-libde265 libheif-plugin-aomenc libheif-plugin-dav1d
 
       - name: Rust toolchain from rust-toolchain.toml
         run: rustup toolchain install

@@ -1,6 +1,6 @@
 # Drivik — self-hosted private drive (design spec)
 
-Status: v0.1 (Core) and v0.2 (Sharing) are implemented. Later sections describe the planned versions in [section 13](#13-versions).
+Status: v0.1 (Core), v0.2 (Sharing), v0.3 (Shrink) and v0.4 (Browse) are implemented. Later sections describe the planned versions in [section 13](#13-versions).
 
 Decisions made while building v0.2:
 
@@ -15,6 +15,44 @@ Decisions made while building v0.2:
 - Links stop working while their owner's account is disabled.
 - When a user is moved to Read-only, nobody can change the files in their drive (they stay readable and shared).
 - Link pages have no "branding" setting.
+
+Decisions made while building v0.3:
+
+- Shrinking is per file. The upload option is a **Shrink after upload** level in the **+** menu, remembered per
+  browser and **Off** by default, instead of a dialog on every upload. Files already stored are shrunk from their menu.
+- Minifold v0.3.1 adds the `lib` target, moves `HwAccel` into `engines`, and adds `engines::has_engine`. With
+  `shrink_generic_zstd` off, a file without an engine ends as `no_gain` ("Kept") without running zstd.
+- A shrunk file cannot be shrunk again (`ALREADY_SHRUNK`) until its original is restored, so originals never chain.
+- A job runs only if its file is not in the trash, still has the version it was queued for, and its owner is not
+  Read-only. Otherwise it fails with a note and nothing changes. Free space is checked against this job and the
+  others running.
+- Owners and editors can download and restore a kept original. Restoring deletes the shrunk copy. If the original's
+  name is taken by then, it gets a numbered name.
+- Kept originals are purged by the cleanup job once `keep_until` passes. `versions.shrunk_from` is set to NULL when the
+  original goes.
+- Job statuses are `queued`, `running`, `done`, `no_gain`, `failed` and `cancelled`. Jobs left `running` at shutdown
+  are queued again at the next start.
+- The runtime image is `debian:trixie-slim` with minifold's apt packages: about 270 MB to download, 1 GB on disk.
+
+Decisions made while building v0.4:
+
+- Thumbnails and preview pages are drawn the first time someone looks, not after upload, so there is no thumbnail
+  queue. They are kept encrypted in `/data/thumbs` under a key of their own, for as long as that version of the file
+  exists. Files the tools can't read are remembered and tried again after a day. Missing picture files, as after a
+  restore without `/data/thumbs`, are drawn again.
+- They are WebP, 480 pixels for thumbnails and 2000 for pages, without the original's metadata. Pictures and PDFs over
+  256 MiB have none. For a video thumbnail only the first and last 32 MiB of the file are decrypted.
+- Two files are drawn at once, each with a limit of 60 seconds and 2 GiB of memory per program.
+- Video and audio play from the original file. Nothing is converted; if the browser can't play it, the preview says so.
+- **Recent** lists files the user opened, downloaded or uploaded. **Recent** and **Starred** cover the user's own and
+  shared items.
+- Activity comes from the audit log. Owners, editors and admins see it, viewers do not, and it has no IP addresses.
+- Opening a file is audited as `file.preview` (`link.preview` for link visitors), once per viewer and file every 15
+  minutes. An admin opening a file they were not given also writes `admin.access`. Admins see no thumbnails in another
+  user's drive, because listing a folder would otherwise show them every picture in it.
+- `view`, `download` and `edit` links have previews, but a link with a download limit has none, because a video or text
+  preview sends the content without counting. For the same reason a `view` link can't have a download limit.
+- Search results, Recent and Starred name an item's parent folder only if the user can open that folder.
 
 ---
 
@@ -93,7 +131,7 @@ Decided: only public links need approval. Signed-in users download freely.
 │  ├─ /dav         WebDAV (app passwords)                               │
 │  └─ /s/<token>   public link pages (approved links only)              │
 │ services: auth · items/ACL · blobs (encrypt/decrypt) · shares ·      │
-│           approvals · audit · jobs (shrink, thumbnails, purge)        │
+│           approvals · audit · previews · jobs (shrink, purge)         │
 │ minifold engines (library) ── ffmpeg, gs, vips, qpdf … (processes)    │
 └───────────┬───────────────────────────────┬──────────────────────────┘
             │ sqlx (internal Docker network)│ files
@@ -131,9 +169,9 @@ Decided: only public links need approval. Signed-in users download freely.
 
 ```
 /data/blobs/<aa>/<bb>/<blob-uuid>     encrypted file content (no user names on disk)
-/data/thumbs/<aa>/<bb>/<blob-uuid>    encrypted thumbnails/previews
+/data/thumbs/<aa>/<bb>/<blob-uuid>    encrypted thumbnails/previews, by preview id
 /data/uploads/<upload-uuid>           encrypted chunks of in-progress uploads
-/data/tmp/                            0700, plaintext only while a shrink/thumbnail job runs; wiped on start
+/data/tmp/                            0700, plaintext only while a shrink job runs or a preview is drawn; wiped on start
 /config/master.key                    0600, 32 bytes
 /config/tls/{cert.pem,key.pem}        provided or self-signed
 ```
@@ -214,7 +252,7 @@ A link points to one file or one folder.
 
 | Option | Values |
 |---|---|
-| Access | `view` (preview only), `download`, `edit` (folder: upload, rename, delete inside), `file_drop` (folder: upload only; visitors cannot list it) |
+| Access | `view` (preview only; no download limit), `download`, `edit` (folder: upload, rename, delete inside), `file_drop` (folder: upload only; visitors cannot list it) |
 | Expiry | date and time, required. The admin sets a maximum (default 30 days). |
 | Password | optional. The admin can make it required. Stored as argon2id. |
 | Download limit | optional N. Each download counts once when it starts. |
@@ -258,7 +296,7 @@ Decided: links requested by an admin go through the same queue. An admin may app
 - Levels are `low`, `medium`, `high` and `extra`. Most formats are **lossy from `medium` up**. PNG stays lossless through `medium`. TIFF and the lossless WebP path are always lossless.
 - Metadata stripping (GPS, camera, PDF author) is on by default.
 - Hardware video encoding: NVENC, QSV or VA-API. VA-API covers your 4600G's Vega iGPU through `/dev/dri`.
-- Minifold is a binary crate today, with no lib target.
+- Minifold had no lib target up to v0.3.0. v0.3.1 adds it.
 
 ### Integration (one way)
 
@@ -333,7 +371,7 @@ There is no sidecar container: that would mean a second Unraid template and plai
 | Access | Every user's drive and folder tree, effective access per user, admin-managed shared folders. Admins can open any folder from here. |
 | Link approvals | Pending queue (approve / reject with a reason), active links, history |
 | Audit log | Filterable table, CSV export |
-| Jobs | Shrink and thumbnail queue, retry or cancel |
+| Jobs | Shrink queue, retry or cancel |
 | Settings | Shrinking (section 8), sharing (max expiry, password required, link page branding off/on), security (session timeouts, WebDAV on/off), trash retention (default 30 d), audit retention, TLS (cert info, regenerate self-signed) |
 | Privacy | Read-only status: "No outbound connections made by this app", egress self-test result, active public links count |
 
@@ -345,18 +383,23 @@ POST   /auth/logout
 GET    /me                    profile, role
 GET    /items/{id}/children   ?sort=&view=   (root = "root")
 GET    /items/{id}            details, versions, effective role
-PATCH  /items/{id}            rename / move / star
+PATCH  /items/{id}            rename / move
+PUT    /items/{id}/star · DELETE /items/{id}/star
 POST   /folders               {parent_id,name}
 POST   /uploads · PUT /uploads/{id} · POST /uploads/{id}/complete
 GET    /items/{id}/content    Range supported
-GET    /items/{id}/thumbnail
+GET    /items/{id}/thumbnail           WebP
+GET    /items/{id}/preview/{part}      info | page number | stream | text (also under /s/{token})
+GET    /items/{id}/activity
 POST   /items/{id}/trash · POST /items/{id}/restore · DELETE /items/{id}  (forever)
 GET    /items/{id}/acl · PUT /items/{id}/acl/{user_id} · DELETE …
 GET    /shared-with-me · /recent · /starred · /trash · /search?q=
 POST   /items/{id}/links      request link (settings + reason)
 GET    /links · PATCH /links/{id} · DELETE /links/{id}
 POST   /items/{id}/shrink     {level}
-GET    /jobs/{id}
+GET    /items/{id}/shrink              latest job and shrunk-version details
+GET    /items/{id}/original · POST /items/{id}/original/restore
+GET    /shrink/options
 /admin/users · /admin/access · /admin/links (approve/reject) · /admin/audit
 /admin/jobs · /admin/settings · /admin/overview
 /s/{token} (public page) · /api/v1/s/{token}/… (public, link-scoped)

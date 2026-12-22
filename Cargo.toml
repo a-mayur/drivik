@@ -1,6 +1,6 @@
 [package]
 name = "drivik"
-version = "0.2.0"
+version = "0.4.0"
 edition = "2024"
 description = "A private, self-hosted file drive with encryption at rest and an admin portal"
 license = "AGPL-3.0-or-later"
@@ -20,6 +20,7 @@ chacha20poly1305 = "0.10"
 chrono = { version = "0.4", features = ["serde"] }
 fs4 = { version = "0.13", features = ["sync"] }
 futures-util = "0.3"
+minifold = { git = "https://github.com/a-mayur/minifold", tag = "v0.3.1" }
 percent-encoding = "2"
 rand = "0.8"
 rcgen = "0.13"
@@ -38,6 +39,8 @@ uuid = { version = "1", features = ["v4", "serde"] }
 tower = { version = "0.5", features = ["util"] }
 
 [profile.release]
+# minifold's JPEG engine reports libjpeg errors by unwinding; "abort" would crash the server on a bad JPEG.
+panic = "unwind"
 lto = true
 codegen-units = 1
 strip = true

@@ -43,6 +43,7 @@ pub enum Actor<'a> {
 pub enum Outcome {
     Ok,
     Denied,
+    Failed,
 }
 
 impl Outcome {
@@ -50,6 +51,7 @@ impl Outcome {
         match self {
             Self::Ok => "ok",
             Self::Denied => "denied",
+            Self::Failed => "failed",
         }
     }
 }

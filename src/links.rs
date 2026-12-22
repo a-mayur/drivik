@@ -19,6 +19,7 @@ use crate::auth::{
 use crate::crypto::{random_token, token_hash};
 use crate::error::{AppError, AppResult};
 use crate::items::{Crumb, file_response, get_item, open_file, validate_name, writable_item};
+use crate::previews;
 use crate::uploads::{self, UploadState, Uploader};
 
 const LINK_COOKIE: &str = "drivik_link";
@@ -75,11 +76,15 @@ fn check_settings(
 ) -> AppResult<String> {
     let bad = |m: String| AppError::bad_request("INVALID_LINK", m);
     match (body.access.as_str(), is_folder) {
-        ("download", _) | ("edit", true) | ("file_drop", true) => {}
+        ("view" | "download", _) | ("edit" | "file_drop", true) => {}
         ("edit" | "file_drop", false) => {
             return Err(bad("Edit and file drop links are only for folders.".into()));
         }
-        _ => return Err(bad("Access must be download, edit or file_drop.".into())),
+        _ => {
+            return Err(bad(
+                "Access must be view, download, edit or file_drop.".into()
+            ));
+        }
     }
     let settings = app.settings();
     let latest = Utc::now() + Duration::days(settings.link_max_days as i64);
@@ -93,8 +98,10 @@ fn check_settings(
         )));
     }
     if let Some(n) = body.max_downloads {
-        if body.access == "file_drop" {
-            return Err(bad("File drop links have no download limit.".into()));
+        if ["view", "file_drop"].contains(&body.access.as_str()) {
+            return Err(bad(
+                "Only download and edit links have a download limit.".into()
+            ));
         }
         if !(1..=MAX_DOWNLOAD_LIMIT).contains(&n) {
             return Err(bad(format!(
@@ -649,6 +656,7 @@ pub struct LinkInfo {
     size: Option<i64>,
     expires_at: Option<DateTime<Utc>>,
     download_limit: Option<i32>,
+    can_preview: bool,
 }
 
 pub async fn public_info(
@@ -668,6 +676,7 @@ pub async fn public_info(
             size: None,
             expires_at: None,
             download_limit: None,
+            can_preview: false,
         }));
     }
     let link = ctx(l);
@@ -683,6 +692,7 @@ pub async fn public_info(
     .await;
     Ok(Json(LinkInfo {
         needs_password: false,
+        can_preview: can_preview(&link),
         name: Some(link.name),
         kind: Some(link.kind),
         access: Some(link.access),
@@ -797,7 +807,7 @@ pub async fn public_list(
     headers: HeaderMap,
 ) -> AppResult<Json<PublicListing>> {
     let link = open_link(&app, &token, &headers).await?;
-    require(&link, &["download", "edit"])?;
+    require(&link, &["view", "download", "edit"])?;
     let folder = inside(&app, &link, id).await?;
     if !folder.is_folder() {
         return Err(AppError::not_found());
@@ -825,6 +835,41 @@ pub async fn public_list(
             .collect(),
         items,
     }))
+}
+
+/// Previewing a video or text sends its content, so a link that limits downloads has no previews.
+fn can_preview(link: &LinkCtx) -> bool {
+    link.access != "file_drop" && link.max_downloads.is_none()
+}
+
+pub async fn public_preview(
+    State(app): State<AppState>,
+    client: Client,
+    Path((token, id, part)): Path<(String, Uuid, String)>,
+    headers: HeaderMap,
+) -> AppResult<Response> {
+    let link = open_link(&app, &token, &headers).await?;
+    if !can_preview(&link) {
+        return Err(AppError::forbidden());
+    }
+    let item = inside(&app, &link, id).await?;
+    if item.is_folder() {
+        return Err(AppError::not_found());
+    }
+    let viewer = format!("{}:{}", link.id, client.ip.as_deref().unwrap_or_default());
+    if previews::first_look(&app, &item, &viewer) {
+        audit::record(
+            &app.db,
+            Actor::Link(link.id),
+            &client,
+            "link.preview",
+            &item.name,
+            Outcome::Ok,
+            json!({"link": link.id, "id": id}),
+        )
+        .await;
+    }
+    previews::serve(&app, &item, &part, &headers).await
 }
 
 /// Always sends the whole file, and counts the download when it starts, so a limit caps how

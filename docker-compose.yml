@@ -16,6 +16,12 @@ services:
     volumes:
       - ${DRIVIK_FILES_PATH:-./drivik-data/files}:/data
       - ${DRIVIK_CONFIG_PATH:-./drivik-data/config}:/config
+    # GPU video encoding with an Intel or AMD GPU (VA-API): uncomment these lines and set
+    # DRIVIK_RENDER_GID in .env. Then pick the encoder in Admin > Settings.
+    # devices:
+    #   - /dev/dri:/dev/dri
+    # group_add:
+    #   - "${DRIVIK_RENDER_GID}"
     networks:
       - default
       - db

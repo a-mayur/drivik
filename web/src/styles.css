@@ -102,7 +102,7 @@ code { font: 12px ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
 .topbar { display: flex; align-items: center; gap: 12px; height: 64px; padding: 0 8px; }
 .logo { display: flex; align-items: center; gap: 10px; font-size: 22px; font-weight: 500; min-width: 180px; color: inherit; text-decoration: none; }
 .logo .mark { width: 36px; height: 36px; border-radius: 12px 12px 12px 4px; background: var(--primary); color: var(--on-primary); display: grid; place-items: center; }
-.search { flex: 1; max-width: 720px; display: flex; align-items: center; gap: 12px; height: 52px; padding: 0 20px; border-radius: var(--r-xl);
+.search { flex: 1; min-width: 0; max-width: 720px; display: flex; align-items: center; gap: 12px; height: 52px; padding: 0 20px; border-radius: var(--r-xl);
   background: var(--surface-highest); transition: border-radius .4s var(--spring), background .2s; }
 .search:focus-within { border-radius: var(--r-m); background: var(--surface-high); box-shadow: var(--shadow); }
 .search input { flex: 1; border: 0; background: none; outline: 0; font-size: 16px; min-width: 0; }
@@ -272,3 +272,44 @@ textarea.input:focus { padding: 11px 15px; }
 .link-page { min-height: 100vh; display: flex; flex-direction: column; max-width: 1100px; margin: 0 auto; padding: 0 16px 24px; }
 .link-page .panel { overflow: visible; }
 .link-page form.narrow { max-width: 420px; margin: 24px auto; }
+.shrink-pick { padding: 8px 12px; border-top: 1px solid var(--outline-variant); }
+.shrink-pick .row { gap: 8px; }
+.shrink-pick select { width: auto; }
+.fabmenu .shrink-pick { border: 0; border-radius: var(--r-m); background: var(--surface-high); box-shadow: var(--shadow); animation: rise .5s var(--spring) both; animation-delay: .12s; }
+.shrink-box { margin-top: 16px; }
+.shrink-box .kv { margin: 8px 0; }
+
+/* Thumbnails, stars, activity and previews */
+.thumb { position: relative; overflow: hidden; }
+.thumb img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.thumb.t-pdf img { object-position: top; }
+.star { display: inline-grid; flex: none; color: #c99700; }
+.star svg.i { width: 18px; height: 18px; }
+:root.dark .star { color: #f3c64b; }
+.activity { margin-top: 16px; }
+.act { display: flex; justify-content: space-between; gap: 12px; padding: 6px 4px; border-bottom: 1px solid var(--outline-variant); }
+.act:last-child { border-bottom: 0; }
+.act span:first-child { min-width: 0; word-break: break-word; }
+.act span:last-child { flex: none; }
+kbd { font: 500 12px Roboto, system-ui, sans-serif; padding: 3px 8px; border-radius: var(--r-xs); background: var(--surface-highest); white-space: nowrap; }
+.viewer { position: fixed; inset: 0; z-index: 18; display: flex; flex-direction: column; background: var(--surface-c); animation: fade .2s; }
+.viewer header { display: flex; align-items: center; gap: 12px; min-height: 64px; padding: 8px 16px; background: var(--surface); }
+.stage { flex: 1; min-height: 0; display: flex; align-items: center; gap: 8px; padding: 8px; }
+.stage .step:disabled { visibility: hidden; }
+.shown { flex: 1; min-width: 0; height: 100%; overflow: auto; display: grid; grid-template-columns: minmax(0, 1fr); place-items: center; }
+.pages { height: 100%; width: 100%; display: grid; grid-template-columns: minmax(0, 1fr); place-items: center; }
+.pages img { max-width: 100%; max-height: 100%; min-width: 0; min-height: 0; object-fit: contain; }
+.pages.many { height: auto; gap: 16px; }
+.pages.many img { width: min(100%, 960px); max-height: none; min-height: 60vh; background: #fff; box-shadow: var(--shadow); }
+.shown video { max-width: 100%; max-height: 100%; min-height: 0; border-radius: var(--r-m); }
+.shown audio { width: min(560px, 100%); }
+.shown pre { width: min(1000px, 100%); min-height: 100%; margin: 0; padding: 20px 24px; border-radius: var(--r-l); background: var(--surface);
+  font: 13px/1.55 ui-monospace, "SF Mono", Menlo, Consolas, monospace; white-space: pre-wrap; word-break: break-word; }
+@media (max-width: 900px) {
+  /* The step buttons float over the file, which needs the full width. */
+  .stage { position: relative; }
+  .stage .step { position: absolute; z-index: 1; background: var(--surface-high); box-shadow: var(--shadow); }
+  .stage .step:first-child { left: 8px; }
+  .stage .step:last-child { right: 8px; }
+  .pages.many img { min-height: 0; }
+}

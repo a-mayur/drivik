@@ -12,6 +12,8 @@
 &#xD;
 Needs PostgreSQL 15 or newer. Install the Drivik-Postgres template first, or point the Database URL at your own server.&#xD;
 &#xD;
+To shrink videos on an Intel or AMD GPU, set GPU to /dev/dri (advanced view), then pick the encoder in Admin, Settings.&#xD;
+&#xD;
 On first start, open the container log and copy the setup code to create the admin account. Back up /config/master.key: without it, files cannot be decrypted.</Overview>
   <Category>Cloud: Productivity: Tools:Utilities</Category>
   <WebUI>https://[IP]:[PORT:8443]/</WebUI>
@@ -27,5 +29,6 @@ On first start, open the container log and copy the setup code to create the adm
   <Config Name="Database URL" Target="DRIVIK_DATABASE_URL" Default="" Mode="" Description="postgres://drivik:PASSWORD@SERVER_IP:5432/drivik . Use the password you set in Drivik-Postgres, or your own server's details." Type="Variable" Display="always" Required="true" Mask="true">postgres://drivik:PASSWORD@SERVER_IP:5432/drivik</Config>
   <Config Name="Certificate names" Target="DRIVIK_TLS_NAMES" Default="" Mode="" Description="Extra host names and IP addresses for the self-signed certificate, comma separated. Example: tower.local,192.168.1.10" Type="Variable" Display="always" Required="false" Mask="false"/>
   <Config Name="Certificate file" Target="DRIVIK_TLS_CERT" Default="" Mode="" Description="Your own certificate (PEM), as a path inside the container, for example /config/tls/fullchain.pem. Leave empty for a self-signed certificate." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="GPU" Target="/dev/dri" Default="" Mode="" Description="Optional. /dev/dri passes an Intel or AMD GPU to Drivik for video shrinking. If Admin, Settings lists no GPU encoder after this, add --group-add=GID to Extra Parameters, where GID is the group of /dev/dri/renderD128 (ls -n /dev/dri)." Type="Device" Display="advanced" Required="false" Mask="false"/>
   <Config Name="Certificate key" Target="DRIVIK_TLS_KEY" Default="" Mode="" Description="Private key (PEM) for the certificate above, for example /config/tls/privkey.pem." Type="Variable" Display="advanced" Required="false" Mask="false"/>
 </Container>

@@ -16,6 +16,7 @@ use crate::auth::{
     hash_password, list_sessions_for,
 };
 use crate::error::{AppError, AppResult};
+use crate::shrink;
 
 #[derive(Serialize, sqlx::FromRow)]
 pub struct UserRow {
@@ -263,6 +264,10 @@ pub struct Overview {
     uploads_in_progress: i64,
     links_pending: i64,
     links_active: i64,
+    jobs_queued: i64,
+    jobs_running: i64,
+    /// The hardware encoder chosen in the settings, when it was not found at startup.
+    hw_missing: Option<&'static str>,
     tls_self_signed: bool,
     version: &'static str,
 }
@@ -287,6 +292,11 @@ pub async fn overview(State(app): State<AppState>) -> AppResult<Json<Overview>> 
     let uploads_in_progress: i64 = sqlx::query_scalar("SELECT count(*) FROM uploads")
         .fetch_one(&app.db)
         .await?;
+    let (jobs_queued, jobs_running): (i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE status = 'queued'), count(*) FILTER (WHERE status = 'running') FROM shrink_jobs",
+    )
+    .fetch_one(&app.db)
+    .await?;
     Ok(Json(Overview {
         used_bytes,
         free_bytes: app.storage.free_space()?,
@@ -298,13 +308,36 @@ pub async fn overview(State(app): State<AppState>) -> AppResult<Json<Overview>> 
         uploads_in_progress,
         links_pending,
         links_active,
+        jobs_queued,
+        jobs_running,
+        hw_missing: app.shrink.missing_hw(&app.settings().hw_accel),
         tls_self_signed: app.tls_self_signed,
         version: env!("CARGO_PKG_VERSION"),
     }))
 }
 
-pub async fn get_settings(State(app): State<AppState>) -> Json<Settings> {
-    Json(app.settings())
+#[derive(Serialize)]
+pub struct SettingsView {
+    #[serde(flatten)]
+    settings: Settings,
+    /// Hardware video encoders found at startup; only these can be chosen.
+    hw_detected: Vec<&'static str>,
+}
+
+fn settings_view(app: &AppState, settings: Settings) -> SettingsView {
+    SettingsView {
+        settings,
+        hw_detected: app
+            .shrink
+            .hw_detected
+            .iter()
+            .map(|h| shrink::hw_name(*h))
+            .collect(),
+    }
+}
+
+pub async fn get_settings(State(app): State<AppState>) -> Json<SettingsView> {
+    Json(settings_view(&app, app.settings()))
 }
 
 pub async fn put_settings(
@@ -312,16 +345,32 @@ pub async fn put_settings(
     client: Client,
     Extension(s): Extension<Session>,
     Json(body): Json<Settings>,
-) -> AppResult<Json<Settings>> {
+) -> AppResult<Json<SettingsView>> {
     body.validate()
         .map_err(|m| AppError::bad_request("INVALID_SETTING", m))?;
+    if body.hw_accel != "off" && app.shrink.missing_hw(&body.hw_accel).is_some() {
+        return Err(AppError::bad_request(
+            "INVALID_SETTING",
+            "That hardware encoder was not found when Drivik started.",
+        ));
+    }
     sqlx::query("UPDATE settings SET trash_days = $1, audit_days = $2, session_idle_hours = $3, link_max_days = $4, \
-         link_password_required = $5 WHERE id = 1")
+         link_password_required = $5, shrink_enabled = $6, shrink_default_level = $7, original_policy = $8, \
+         original_keep_days = $9, strip_metadata = $10, shrink_generic_zstd = $11, shrink_workers = $12, hw_accel = $13 \
+         WHERE id = 1")
         .bind(body.trash_days)
         .bind(body.audit_days)
         .bind(body.session_idle_hours)
         .bind(body.link_max_days)
         .bind(body.link_password_required)
+        .bind(body.shrink_enabled)
+        .bind(&body.shrink_default_level)
+        .bind(&body.original_policy)
+        .bind(body.original_keep_days)
+        .bind(body.strip_metadata)
+        .bind(body.shrink_generic_zstd)
+        .bind(body.shrink_workers)
+        .bind(&body.hw_accel)
         .execute(&app.db)
         .await?;
     let old = std::mem::replace(
@@ -338,7 +387,8 @@ pub async fn put_settings(
         json!({"from": old, "to": body}),
     )
     .await;
-    Ok(Json(body))
+    app.shrink.wake();
+    Ok(Json(settings_view(&app, body)))
 }
 
 #[derive(Deserialize)]

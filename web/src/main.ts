@@ -1,5 +1,6 @@
 import { LitElement, html, nothing, svg, type TemplateResult } from 'lit';
 import { Directive, directive, type ElementPart } from 'lit/directive.js';
+import { keyed } from 'lit/directives/keyed.js';
 
 type Role = 'admin' | 'user' | 'readonly';
 
@@ -23,7 +24,9 @@ interface Item {
   created_at: string;
   updated_at: string;
   trashed_at: string | null;
+  /** Only in search results, Recent and Starred. */
   parent_name?: string | null;
+  can_write?: boolean;
 }
 
 type ItemRole = 'viewer' | 'editor' | 'owner';
@@ -69,7 +72,7 @@ interface AccessRow {
   created_at: string;
 }
 
-type LinkAccess = 'download' | 'edit' | 'file_drop';
+type LinkAccess = 'view' | 'download' | 'edit' | 'file_drop';
 
 interface LinkView {
   id: string;
@@ -106,6 +109,7 @@ interface LinkInfo {
   size: number | null;
   expires_at: string | null;
   download_limit: number | null;
+  can_preview: boolean;
 }
 
 interface PublicItem {
@@ -119,6 +123,35 @@ interface PublicItem {
 interface PublicListing {
   path: { id: string; name: string }[];
   items: PublicItem[];
+}
+
+interface PreviewInfo {
+  view: 'pages' | 'video' | 'audio' | 'text' | 'none';
+  pages: number;
+}
+
+interface Viewer {
+  files: Pick<Item, 'id' | 'name' | 'size'>[];
+  at: number;
+  /** '/items' for the signed-in user, or a share link's item path. */
+  base: string;
+  download: boolean;
+  info: PreviewInfo | null;
+  text: string;
+  truncated: boolean;
+  error: string;
+  unplayable: boolean;
+  /** What had the focus before, to give it back on close. */
+  opener: Element | null;
+}
+
+interface ActivityEntry {
+  at: string;
+  who: string;
+  action: string;
+  old_name: string | null;
+  shared_with: string | null;
+  file: string | null;
 }
 
 interface SessionInfo {
@@ -149,6 +182,9 @@ interface Overview {
   uploads_in_progress: number;
   links_pending: number;
   links_active: number;
+  jobs_queued: number;
+  jobs_running: number;
+  hw_missing: string | null;
   tls_self_signed: boolean;
   version: string;
 }
@@ -159,6 +195,54 @@ interface Settings {
   session_idle_hours: number;
   link_max_days: number;
   link_password_required: boolean;
+  shrink_enabled: boolean;
+  shrink_default_level: Level;
+  original_policy: 'keep' | 'replace' | 'keep_days';
+  original_keep_days: number;
+  strip_metadata: boolean;
+  shrink_generic_zstd: boolean;
+  shrink_workers: number;
+  hw_accel: string;
+  /** Hardware encoders found when the server started. */
+  hw_detected?: string[];
+}
+
+type Level = 'low' | 'medium' | 'high' | 'extra';
+
+interface ShrinkOptions {
+  enabled: boolean;
+  default_level: Level;
+}
+
+type JobStatus = 'queued' | 'running' | 'done' | 'no_gain' | 'failed' | 'cancelled';
+
+interface JobView {
+  id: string;
+  item_id: string;
+  item_name: string;
+  owner_name: string;
+  requested_by: string | null;
+  level: Level;
+  status: JobStatus;
+  progress: number;
+  note: string | null;
+  original_size: number;
+  output_size: number | null;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
+interface ShrinkState {
+  job: JobView | null;
+  shrunk: {
+    original_size: number;
+    original_name: string | null;
+    level: Level | null;
+    note: string | null;
+    original_kept: boolean;
+    keep_until: string | null;
+  } | null;
 }
 
 interface AuditRow {
@@ -191,6 +275,9 @@ interface Upload {
   parentId: string | null;
   ownerId: string;
   conflict: Conflict;
+  /** Level to shrink the file at once it is uploaded, or '' for none. */
+  shrink: Level | '';
+  shrinkNote: string;
   id: string | null;
   sent: number;
   status: 'waiting' | 'uploading' | 'done' | 'failed' | 'cancelled';
@@ -256,6 +343,9 @@ const P: Record<string, string> = {
   home: 'M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8z',
   trash: 'M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z',
   add: 'M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z',
+  star: 'M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z',
+  clock: 'M11.99 2C6.47 2 2 6.48 2 12s4.47 10 9.99 10C17.52 22 22 17.52 22 12S17.52 2 11.99 2zM12 20c-4.42 0-8-3.58-8-8s3.58-8 8-8 8 3.58 8 8-3.58 8-8 8zm.5-13H11v6l5.25 3.15.75-1.23-4.5-2.67z',
+  back: 'M15.41 7.41L14 6l-6 6 6 6 1.41-1.41L10.83 12z',
   search: 'M15.5 14h-.79l-.28-.27C15.41 12.59 16 11.11 16 9.5 16 5.91 13.09 3 9.5 3S3 5.91 3 9.5 5.91 16 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z',
   more: 'M12 8c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zm0 2c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm0 6c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z',
   grid: 'M3 3v8h8V3H3zm6 6H5V5h4v4zm-6 4v8h8v-8H3zm6 6H5v-4h4v4zm4-16v8h8V3h-8zm6 6h-4V5h4v4zm-6 4v8h8v-8h-8zm6 6h-4v-4h4v4z',
@@ -285,6 +375,7 @@ const P: Record<string, string> = {
   devices: 'M4 6h18V4H4c-1.1 0-2 .9-2 2v11H0v3h14v-3H4V6zm19 2h-6c-.55 0-1 .45-1 1v10c0 .55.45 1 1 1h6c.55 0 1-.45 1-1V9c0-.55-.45-1-1-1zm-1 9h-4v-7h4v7z',
   key: 'M12.65 10C11.83 7.67 9.61 6 7 6c-3.31 0-6 2.69-6 6s2.69 6 6 6c2.61 0 4.83-1.67 5.65-4H17v4h4v-4h2v-4H12.65zM7 14c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2z',
   warn: 'M1 21h22L12 2 1 21zm12-3h-2v-2h2v2zm0-4h-2v-4h2v4z',
+  compress: 'M8 19h3v3h2v-3h3l-4-4-4 4zm8-15h-3V1h-2v3H8l4 4 4-4zM4 9v2h16V9H4zm0 3h16v2H4z',
   refresh: 'M17.65 6.35C16.2 4.9 14.21 4 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08c-.82 2.33-3.04 4-5.65 4-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z',
 };
 
@@ -333,6 +424,45 @@ function itemIcon(item: Pick<Item, 'kind' | 'name'>): TemplateResult {
   const kind = fileKind(item);
   return html`<span class="ficon c-${kind}">${ic(KIND_ICON[kind])}</span>`;
 }
+
+// What the server can draw a thumbnail for.
+const HAS_THUMB = /\.(jpe?g|png|gif|webp|hei[cf]|avif|tiff?|pdf|mp4|m4v|mov|webm|mkv|avi|mpe?g|wmv|flv|3gp)$/i;
+
+const ACTIVITY: Record<string, (what: string, e: ActivityEntry) => string> = {
+  'admin.access': (w) => `opened ${w} as an admin`,
+  'file.upload': (w) => `uploaded ${w}`,
+  'file.replace': (w) => `uploaded a new version of ${w}`,
+  'file.preview': (w) => `opened ${w}`,
+  'file.download': (w) => `downloaded ${w}`,
+  'file.shrink': (w) => `asked to shrink ${w}`,
+  'file.restore_original': (w) => `restored the original of ${w}`,
+  'shrink.done': (w) => `shrank ${w}`,
+  'shrink.kept': (w) => `kept ${w} at its size`,
+  'shrink.cancelled': (w) => `stopped shrinking ${w}`,
+  'job.cancel': (w) => `cancelled shrinking ${w}`,
+  'job.retry': (w) => `retried shrinking ${w}`,
+  'folder.create': (w) => `created ${w}`,
+  'item.rename': (w, e) => `renamed ${w} from “${e.old_name}”`,
+  'item.move': (w) => `moved ${w}`,
+  'item.trash': (w) => `moved ${w} to the trash`,
+  'item.restore': (w) => `restored ${w} from the trash`,
+  'share.grant': (w, e) => `shared ${w} with ${e.shared_with}`,
+  'share.revoke': (w, e) => `stopped sharing ${w} with ${e.shared_with}`,
+  'link.request': (w) => `requested a link to ${w}`,
+  'link.update': (w) => `changed a link to ${w}`,
+  'link.approve': (w) => `approved a link to ${w}`,
+  'link.reject': (w) => `rejected a link to ${w}`,
+  'link.revoke': (w) => `turned off a link to ${w}`,
+  'link.view': (w) => `visited the link to ${w}`,
+  'link.preview': (w) => `opened ${w}`,
+  'link.download': (w) => `downloaded ${w}`,
+};
+
+const SHORTCUTS: [string, string][] = [
+  ['/', 'Search'], ['Arrow keys', 'Move between items'], ['Enter', 'Open'], ['S', 'Add or remove a star'],
+  ['I', 'Show or hide details'], ['F2', 'Rename'], ['Delete', 'Move to trash'], ['N', 'New folder'], ['U', 'Upload files'],
+  ['← →', 'Previous or next file in a preview'], ['Esc', 'Close'], ['?', 'Show this list'],
+];
 
 function bytes(n: number): string {
   if (n < 1024) return `${n} B`;
@@ -383,9 +513,10 @@ function randomPassword(): string {
 }
 
 const ROLE_LABEL: Record<Role, string> = { admin: 'Admin', user: 'User', readonly: 'Read-only' };
-const ACCESS_LABEL: Record<LinkAccess, string> = { download: 'Download', edit: 'Edit', file_drop: 'File drop' };
+const ACCESS_LABEL: Record<LinkAccess, string> = { view: 'View only', download: 'Download', edit: 'Edit', file_drop: 'File drop' };
 const ACCESS_HELP: Record<LinkAccess, string> = {
-  download: 'Visitors can see and download.',
+  view: 'Visitors can open files in the browser and get no download button. Someone determined can still save what they see.',
+  download: 'Visitors can open and download files. With a download limit they can only download.',
   edit: 'Visitors can download, upload, rename and delete inside the folder.',
   file_drop: 'Visitors can only upload. They cannot see what is in the folder.',
 };
@@ -393,6 +524,28 @@ const STATUS_TAG: Record<LinkView['status'], string> = {
   pending: 'warn', active: 'ok', rejected: 'err', revoked: '', expired: '', exhausted: '',
 };
 const linkUrl = (token: string) => `${location.origin}/s/${token}`;
+
+const LEVELS: Level[] = ['low', 'medium', 'high', 'extra'];
+const LEVEL_LABEL: Record<Level, string> = { low: 'Low', medium: 'Medium', high: 'High', extra: 'Extra' };
+// minifold keeps PNG lossless through Medium; photos, videos and PDFs lose a little quality from Medium up.
+const LOSSY_FROM_MEDIUM = /\.(jpe?g|webp|gif|heic|heif|avif|pdf|mp4|m4v|mov|mkv|webm)$/i;
+const LOSSY_FROM_HIGH = /\.png$/i;
+const lossy = (level: Level, name: string) =>
+  level !== 'low' && (LOSSY_FROM_MEDIUM.test(name) || (level !== 'medium' && LOSSY_FROM_HIGH.test(name)));
+const levelHint = (level: Level, names: string[]) => {
+  if (!names.length) {
+    return level === 'low' ? 'Low keeps full quality for most files.'
+      : `${LEVEL_LABEL[level]} lowers the quality of photos, videos and PDFs a little to save more space.`;
+  }
+  const n = names.filter((name) => lossy(level, name)).length;
+  const what = names.length === 1 ? 'this file' : `${n} of the ${names.length} files`;
+  if (n) return `${LEVEL_LABEL[level]} is lossy for ${what}: quality drops a little to save more space.`;
+  return `${LEVEL_LABEL[level]} keeps full quality for ${names.length === 1 ? 'this file' : 'these files'}.`;
+};
+const JOB_TAG: Record<JobStatus, string> = {
+  queued: 'Waiting', running: 'Shrinking', done: 'Shrunk', no_gain: 'Kept', failed: 'Failed', cancelled: 'Cancelled',
+};
+const saved = (from: number, to: number) => (from ? Math.round((1 - to / from) * 100) : 0);
 
 /** A date input value (local day) as the end of that day. */
 function endOfDay(day: string): string {
@@ -423,12 +576,14 @@ type View =
   | { name: 'password' }
   | { name: 'drive'; folder: string | null; owner: string | null }
   | { name: 'search'; q: string }
+  | { name: 'recent' }
+  | { name: 'starred' }
   | { name: 'trash' }
   | { name: 'shared' }
   | { name: 'link'; token: string; folder: string | null }
   | { name: 'admin'; tab: AdminTab };
 
-type AdminTab = 'overview' | 'users' | 'access' | 'links' | 'audit' | 'settings';
+type AdminTab = 'overview' | 'users' | 'access' | 'links' | 'jobs' | 'audit' | 'settings';
 type LinkTab = 'pending' | 'active' | 'history';
 
 function parseRoute(): View {
@@ -437,10 +592,12 @@ function parseRoute(): View {
   const link = path.match(/^\/s\/([A-Za-z0-9_-]+)$/);
   if (link) return { name: 'link', token: link[1], folder: q.get('f') };
   if (path === '/search') return { name: 'search', q: q.get('q') ?? '' };
+  if (path === '/recent') return { name: 'recent' };
+  if (path === '/starred') return { name: 'starred' };
   if (path === '/trash') return { name: 'trash' };
   if (path === '/shared') return { name: 'shared' };
   if (path === '/admin') return { name: 'admin', tab: 'overview' };
-  const admin = path.match(/^\/admin\/(users|access|links|audit|settings)$/);
+  const admin = path.match(/^\/admin\/(users|access|links|jobs|audit|settings)$/);
   if (admin) return { name: 'admin', tab: admin[1] as AdminTab };
   const folder = path.match(/^\/drive\/([0-9a-f-]{36})$/);
   if (folder) return { name: 'drive', folder: folder[1], owner: null };
@@ -465,10 +622,20 @@ class DrivikApp extends LitElement {
   private linkListing: PublicListing | null = null;
   private results: Item[] = [];
   private selected: Item | null = null;
+  private stars = new Set<string>();
+  private viewer: Viewer | null = null;
+  private activity: { id: string; entries: ActivityEntry[] | null; error: string } | null = null;
   private showDetails = localStorage.getItem('drivik.details') === '1';
   private layout: 'grid' | 'list' = localStorage.getItem('drivik.layout') === 'list' ? 'list' : 'grid';
   private dragging = false;
 
+  private shrinkOptions: ShrinkOptions | null = null;
+  private uploadShrink = (localStorage.getItem('drivik.shrink') ?? '') as Level | '';
+  private shrinkInfo: { id: string; state: ShrinkState } | null = null;
+  private shrinkFetching = '';
+  private shrinkTimer = 0;
+  private jobs: JobView[] = [];
+  private jobTab: 'active' | 'history' = 'active';
   private overview: Overview | null = null;
   private users: UserRow[] = [];
   private settings: Settings | null = null;
@@ -493,12 +660,8 @@ class DrivikApp extends LitElement {
   connectedCallback() {
     super.connectedCallback();
     this.applyTheme();
-    window.addEventListener('popstate', () => this.route());
-    window.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && (this.dialog || this.menu || this.fabOpen)) {
-        this.closeLayers();
-      }
-    });
+    window.addEventListener('popstate', () => (this.viewer ? this.hidePreview() : this.route()));
+    window.addEventListener('keydown', (e) => this.keyPressed(e));
     window.addEventListener('beforeunload', (e) => {
       if (this.uploading) e.preventDefault();
     });
@@ -549,6 +712,20 @@ class DrivikApp extends LitElement {
       this.view = { name: 'password' };
       return this.r();
     }
+    if (this.me.role !== 'readonly') {
+      api<ShrinkOptions>('GET', '/shrink/options')
+        .then((o) => {
+          this.shrinkOptions = o;
+          this.r();
+        })
+        .catch(() => {});
+    }
+    api<Item[]>('GET', '/starred')
+      .then((items) => {
+        this.stars = new Set(items.map((i) => i.id));
+        this.r();
+      })
+      .catch(() => {});
     const home = this.me.role === 'readonly' ? '/shared' : '/drive';
     if (location.pathname === '/' || location.pathname === '/login') history.replaceState(null, '', home);
     this.route();
@@ -576,6 +753,8 @@ class DrivikApp extends LitElement {
     }
     this.view = view;
     this.listing = null;
+    this.results = [];
+    this.viewer = null;
     this.closeLayers();
     this.selected = null;
     this.pageError = '';
@@ -597,6 +776,7 @@ class DrivikApp extends LitElement {
     // A slower response for a view the user already left must not overwrite the new one.
     const current = () => this.view === v;
     this.loading = true;
+    this.activity = null;
     this.r();
     try {
       if (v.name === 'drive') {
@@ -616,7 +796,7 @@ class DrivikApp extends LitElement {
         const base = `/s/${v.token}`;
         // Fetched once per link, so moving between folders is not logged as another visit.
         const info = this.linkInfo && this.linkToken === v.token ? this.linkInfo : await api<LinkInfo>('GET', base);
-        const browsable = info.kind === 'folder' && (info.access === 'download' || info.access === 'edit');
+        const browsable = info.kind === 'folder' && info.access !== 'file_drop';
         const listing = browsable ? await api<PublicListing>('GET', `${base}/folders/${v.folder ?? info.item_id}/children`) : null;
         if (current()) {
           this.linkInfo = info;
@@ -625,6 +805,9 @@ class DrivikApp extends LitElement {
         }
       } else if (v.name === 'search') {
         const results = await api<Item[]>('GET', `/search?q=${encodeURIComponent(v.q)}`);
+        if (current()) this.results = results;
+      } else if (v.name === 'recent' || v.name === 'starred') {
+        const results = await api<Item[]>('GET', `/${v.name}`);
         if (current()) this.results = results;
       } else if (v.name === 'admin') {
         if (v.tab === 'overview') {
@@ -647,6 +830,14 @@ class DrivikApp extends LitElement {
           const links = await api<LinkView[]>('GET', `/admin/links?state=${this.linkTab}`);
           if (current()) this.adminLinks = links;
         }
+        if (v.tab === 'jobs') {
+          const jobs = await api<JobView[]>('GET', `/admin/jobs?state=${this.jobTab}`);
+          if (current()) {
+            this.jobs = jobs;
+            // Running jobs report progress, so keep the active list fresh while it is open.
+            if (this.jobTab === 'active' && jobs.length) setTimeout(() => current() && this.load(), 3000);
+          }
+        }
         if (v.tab === 'audit') await this.loadAudit(false);
       }
     } catch (e) {
@@ -662,6 +853,7 @@ class DrivikApp extends LitElement {
     if (e instanceof ApiError && e.status === 401 && this.view.name !== 'login' && this.view.name !== 'link') {
       this.me = null;
       this.view = { name: 'login' };
+      this.viewer = null;
       this.closeLayers();
       this.toast('Your session ended. Sign in again.', true);
       return true;
@@ -889,7 +1081,7 @@ class DrivikApp extends LitElement {
     const railLink = (href: string, icon: string, label: string, on: boolean) =>
       html`<a href=${href} class=${on ? 'on' : ''} @click=${this.nav} aria-current=${on ? 'page' : 'false'}>
         <span class="pill">${ic(icon)}</span>${label}</a>`;
-    return html`<div class="app" @click=${() => (this.menu || this.fabOpen) && this.closeLayers()}>
+    return html`<div class="app" ?inert=${!!this.viewer} @click=${() => (this.menu || this.fabOpen) && this.closeLayers()}>
         <nav class="rail" aria-label="Main">
           ${canAdd
             ? html`<button class="fab" aria-label="New" title="New" @click=${(e: Event) => {
@@ -900,6 +1092,8 @@ class DrivikApp extends LitElement {
               }}>${ic('add')}</button>`
             : html`<div class="fab-space"></div>`}
           ${me.role !== 'readonly' ? railLink('/drive', 'home', 'My Drive', (v.name === 'drive' && this.listing?.owner.id === me.id) || v.name === 'search') : nothing}
+          ${railLink('/recent', 'clock', 'Recent', v.name === 'recent')}
+          ${railLink('/starred', 'star', 'Starred', v.name === 'starred')}
           <a href="/shared" class=${v.name === 'shared' || (v.name === 'drive' && !!this.listing && this.listing.owner.id !== me.id && !this.listing.admin_view) ? 'on' : ''}
             @click=${this.nav} aria-current=${v.name === 'shared' ? 'page' : 'false'}>
             <span class="pill">${ic('shared')}${this.sharedUnseen
@@ -928,6 +1122,7 @@ class DrivikApp extends LitElement {
           <div class="content">${this.renderPage()}</div>
         </div>
       </div>
+      ${this.renderViewer()}
       ${this.fabOpen ? this.renderFabMenu() : nothing}
       ${this.menu
         ? html`<div class="menu" role="menu" ${place({ left: `${this.menu.x}px`, top: `${this.menu.y}px` })}
@@ -952,6 +1147,7 @@ class DrivikApp extends LitElement {
         this.toast('Password changed. Other devices were signed out.');
       }, true)}`)}>${ic('key')} Change password</button>
       <button role="menuitem" @click=${() => this.toggleTheme()}>${ic('dark')} Toggle dark mode</button>
+      <button role="menuitem" @click=${() => this.shortcutsDialog()}>${ic('info')} Keyboard shortcuts</button>
       <hr />
       <button role="menuitem" @click=${() => this.logout()}>${ic('logout')} Sign out</button>`;
   }
@@ -961,6 +1157,7 @@ class DrivikApp extends LitElement {
       <button @click=${() => this.newFolder()}>${ic('newfolder')} New folder</button>
       <button @click=${() => this.pick('pick-files')}>${ic('upload')} Upload files</button>
       <button @click=${() => this.pick('pick-folder')}>${ic('folder')} Upload folder</button>
+      ${this.shrinkPicker()}
     </div>`;
   }
 
@@ -982,7 +1179,11 @@ class DrivikApp extends LitElement {
   private renderPage() {
     const v = this.view;
     if (v.name === 'drive') return this.renderDrive();
-    if (v.name === 'search') return this.renderSearch(v.q);
+    if (v.name === 'search') {
+      return this.renderHits(`Results for “${v.q}”`, 'search', 'No matches', 'Search looks at the names of your files and those shared with you.');
+    }
+    if (v.name === 'recent') return this.renderHits('Recent', 'clock', 'Nothing here yet', 'Files you open, download or upload appear here.');
+    if (v.name === 'starred') return this.renderHits('Starred', 'star', 'No stars yet', 'Star a file or folder from its menu to find it here.');
     if (v.name === 'trash') return this.renderTrash();
     if (v.name === 'shared') return this.renderShared();
     if (v.name === 'admin') return this.renderAdmin(v.tab);
@@ -1037,7 +1238,7 @@ class DrivikApp extends LitElement {
         @dragover=${dropHandlers?.over} @dragleave=${dropHandlers?.leave} @drop=${dropHandlers?.drop}>
         ${l?.admin_view
           ? html`<div class="notice info">${ic('eye')}<div>You are viewing <b>${l.owner.display_name}</b>'s drive as an admin.
-              Every folder you open and file you download here is recorded in the audit log.</div></div>`
+              Every folder and file you open or download here is recorded in the audit log. Thumbnails are off.</div></div>`
           : nothing}
         <div class="head">
           <nav class="crumbs" aria-label="Folder path">
@@ -1088,13 +1289,52 @@ class DrivikApp extends LitElement {
   }
 
   private select(item: Item) {
+    // Small screens have no details panel, so a tap opens the file.
+    if (matchMedia('(max-width: 900px)').matches) return this.open(item);
     this.selected = this.selected?.id === item.id ? null : item;
     this.r();
   }
 
   private open(item: Item) {
-    if (item.kind === 'folder') this.go(`/drive/${item.id}`);
-    else this.download(item);
+    if (item.kind === 'folder') return this.go(`/drive/${item.id}`);
+    const files = this.shown().filter((i) => i.kind === 'file');
+    const at = files.findIndex((i) => i.id === item.id);
+    if (at < 0) this.preview([item], 0);
+    else this.preview(files, at);
+  }
+
+  /** The items on the current page, in order. */
+  private shown(): Item[] {
+    const v = this.view.name;
+    return v === 'drive' ? this.listing?.items ?? [] : v === 'shared' ? this.sharedItems : this.results;
+  }
+
+  private thumb(item: Item) {
+    const kind = fileKind(item);
+    const drawn = item.kind === 'file' && HAS_THUMB.test(item.name) && !this.listing?.admin_view;
+    // The icon stays underneath, for files that turn out to have no picture.
+    return html`<div class="thumb t-${kind}">${ic(KIND_ICON[kind])}
+      ${drawn
+        ? keyed(item.id, html`<img loading="lazy" alt="" src="/api/v1/items/${item.id}/thumbnail?v=${Date.parse(item.updated_at)}" />`)
+        : nothing}</div>`;
+  }
+
+  private starMark(item: Item) {
+    return this.stars.has(item.id) ? html`<span class="star" title="Starred">${ic('star')}</span>` : nothing;
+  }
+
+  private async toggleStar(item: Item) {
+    this.closeLayers();
+    const on = !this.stars.has(item.id);
+    try {
+      await api(on ? 'PUT' : 'DELETE', `/items/${item.id}/star`);
+      if (on) this.stars.add(item.id);
+      else this.stars.delete(item.id);
+      if (this.view.name === 'starred') await this.load();
+      this.r();
+    } catch (e) {
+      if (!this.handleAuth(e)) this.toast(this.message(e), true);
+    }
   }
 
   private moreButton(item: Item) {
@@ -1110,8 +1350,8 @@ class DrivikApp extends LitElement {
             <div class="grid">
               ${folders.map(
                 (f) => html`<div class="folder ${sel === f.id ? 'sel' : ''}" tabindex="0" role="button" aria-label="Open folder ${f.name}"
-                    @click=${() => this.open(f)} @keydown=${(e: KeyboardEvent) => e.key === 'Enter' && this.open(f)}>
-                    ${itemIcon(f)}<span class="grow ellipsis" title=${f.name}>${f.name}</span>${this.moreButton(f)}
+                    data-item=${f.id} @click=${() => this.open(f)}>
+                    ${itemIcon(f)}<span class="grow ellipsis" title=${f.name}>${f.name}</span>${this.starMark(f)}${this.moreButton(f)}
                   </div>`,
               )}
             </div>`
@@ -1119,15 +1359,13 @@ class DrivikApp extends LitElement {
       ${files.length
         ? html`<div class="section-label">Files</div>
             <div class="grid">
-              ${files.map((f) => {
-                const kind = fileKind(f);
-                return html`<div class="card ${sel === f.id ? 'sel' : ''}" tabindex="0" role="button" aria-label=${f.name}
-                    @click=${() => this.select(f)} @dblclick=${() => this.open(f)}
-                    @keydown=${(e: KeyboardEvent) => e.key === 'Enter' && this.open(f)}>
-                    <div class="top">${itemIcon(f)}<span class="grow ellipsis" title=${f.name}>${f.name}</span>${this.moreButton(f)}</div>
-                    <div class="thumb t-${kind}">${ic(KIND_ICON[kind])}</div>
-                  </div>`;
-              })}
+              ${files.map(
+                (f) => html`<div class="card ${sel === f.id ? 'sel' : ''}" tabindex="0" role="button" aria-label=${f.name}
+                    data-item=${f.id} @click=${() => this.select(f)} @dblclick=${() => this.open(f)}>
+                    <div class="top">${itemIcon(f)}<span class="grow ellipsis" title=${f.name}>${f.name}</span>${this.starMark(f)}${this.moreButton(f)}</div>
+                    ${this.thumb(f)}
+                  </div>`,
+              )}
             </div>`
         : nothing}`;
   }
@@ -1139,11 +1377,10 @@ class DrivikApp extends LitElement {
       <thead><tr><th>Name</th>${withLocation ? html`<th>Location</th>` : nothing}<th>Modified</th><th>Size</th><th></th></tr></thead>
       <tbody>
         ${items.map(
-          (i) => html`<tr class="click ${sel === i.id ? 'sel' : ''}" tabindex="0"
-              @click=${() => (i.kind === 'folder' ? this.open(i) : this.select(i))} @dblclick=${() => i.kind === 'file' && this.open(i)}
-              @keydown=${(e: KeyboardEvent) => e.key === 'Enter' && this.open(i)}>
-              <td class="wrap"><div class="namecell">${itemIcon(i)}<span>${i.name}</span></div></td>
-              ${withLocation ? html`<td class="muted">${i.parent_name ?? 'My Drive'}</td>` : nothing}
+          (i) => html`<tr class="click ${sel === i.id ? 'sel' : ''}" tabindex="0" data-item=${i.id}
+              @click=${() => (i.kind === 'folder' ? this.open(i) : this.select(i))} @dblclick=${() => i.kind === 'file' && this.open(i)}>
+              <td class="wrap"><div class="namecell">${itemIcon(i)}<span>${i.name}</span>${this.starMark(i)}</div></td>
+              ${withLocation ? html`<td class="muted">${i.parent_name ?? (i.owner_id === this.me!.id ? 'My Drive' : 'Shared with me')}</td>` : nothing}
               <td class="muted">${date(i.updated_at)}</td>
               <td class="muted">${i.kind === 'folder' ? '—' : bytes(i.size)}</td>
               <td>${this.moreButton(i)}</td>
@@ -1158,7 +1395,7 @@ class DrivikApp extends LitElement {
       <div class="head"><h2 class="grow">Details</h2>
         <button class="icon-btn" aria-label="Close details" @click=${() => this.toggleDetails()}>${ic('close')}</button></div>
       ${item
-        ? html`<div class="thumb t-${fileKind(item)}">${ic(KIND_ICON[fileKind(item)])}</div>
+        ? html`${this.thumb(item)}
             <h3 class="detail-name">${item.name}</h3>
             <dl class="kv">
               <dt>Type</dt><dd>${KIND_LABEL[fileKind(item)]}</dd>
@@ -1168,8 +1405,11 @@ class DrivikApp extends LitElement {
               <dt>Created</dt><dd>${dateTime(item.created_at)}</dd>
             </dl>
             ${item.kind === 'file'
-              ? html`<button class="btn tonal" @click=${() => this.download(item)}>${ic('download')} Download</button>`
+              ? html`<div class="row"><button class="btn filled" @click=${() => this.open(item)}>${ic('eye')} Open</button>
+                  <button class="btn tonal" @click=${() => this.download(item)}>${ic('download')} Download</button></div>`
               : nothing}
+            ${this.renderShrink(item)}
+            ${this.renderActivity(item)}
             <div class="notice mt">${ic('lock')}
               <div class="small">Encrypted at rest on this server. Only people with access to this drive can open it.</div></div>`
         : html`<p class="muted">Select a file to see its details.</p>`}
@@ -1178,21 +1418,25 @@ class DrivikApp extends LitElement {
 
   private itemMenu(item: Item) {
     const v = this.view.name;
-    const writable =
-      v === 'search' ? this.me!.role !== 'readonly'
-      : v === 'shared' ? (item as SharedItem).role === 'editor' && this.me!.role !== 'readonly'
-      : !!this.listing?.can_write;
+    const writable = this.canWrite(item);
     return html`
+      <button role="menuitem" @click=${() => this.open(item)}>${ic(item.kind === 'folder' ? 'folder' : 'eye')} Open</button>
       ${item.kind === 'folder'
-        ? html`<button role="menuitem" @click=${() => this.open(item)}>${ic('folder')} Open</button>`
+        ? nothing
         : html`<button role="menuitem" @click=${() => { this.closeLayers(); this.download(item); }}>${ic('download')} Download</button>`}
       <button role="menuitem" @click=${() => {
         this.selected = item;
         if (!this.showDetails) this.toggleDetails();
         this.closeLayers();
       }}>${ic('info')} Details</button>
+      ${this.listing?.admin_view
+        ? nothing
+        : html`<button role="menuitem" @click=${() => this.toggleStar(item)}>${ic('star')} ${this.stars.has(item.id) ? 'Remove star' : 'Add star'}</button>`}
       ${writable
         ? html`<button role="menuitem" @click=${() => this.shareDialog(item)}>${ic('share')} Share</button>
+            ${item.kind === 'file' && this.shrinkOptions?.enabled
+              ? html`<button role="menuitem" @click=${() => this.shrinkDialog(item)}>${ic('compress')} Shrink…</button>`
+              : nothing}
             <hr />
             <button role="menuitem" @click=${() => this.rename(item)}>${ic('edit')} Rename</button>
             ${v === 'shared' ? nothing : html`<button role="menuitem" @click=${() => this.move(item)}>${ic('move')} Move</button>`}
@@ -1249,7 +1493,7 @@ class DrivikApp extends LitElement {
     this.nameDialog(`Rename ${item.kind}`, 'New name', item.name, 'Rename', async (name) => {
       await api('POST', `/items/${item.id}/rename`, { name });
       this.toast(`Renamed to “${name}”.`);
-      await this.load();
+      await this.refreshSelected(item.id);
     });
   }
 
@@ -1341,8 +1585,8 @@ class DrivikApp extends LitElement {
         ? html`<div class="table-wrap"><table>
             <thead><tr><th>Name</th><th>Owner</th><th>Access</th><th>Shared</th><th></th></tr></thead>
             <tbody>${items.map(
-              (i) => html`<tr class="click" tabindex="0" @click=${() => this.open(i)} @keydown=${(e: KeyboardEvent) => e.key === 'Enter' && this.open(i)}>
-                <td class="wrap"><div class="namecell">${itemIcon(i)}<span>${i.name}</span></div></td>
+              (i) => html`<tr class="click" tabindex="0" data-item=${i.id} @click=${() => this.open(i)}>
+                <td class="wrap"><div class="namecell">${itemIcon(i)}<span>${i.name}</span>${this.starMark(i)}</div></td>
                 <td class="muted">${i.owner_name}</td>
                 <td><span class="tag ${i.role === 'editor' ? 'pri' : ''}">${i.role === 'editor' ? 'Editor' : 'Viewer'}</span></td>
                 <td class="muted">${ago(i.shared_at)}${i.shared_by ? ` by ${i.shared_by}` : ''}</td>
@@ -1439,7 +1683,7 @@ class DrivikApp extends LitElement {
   }
 
   private linkDialog(item: Pick<Item, 'id' | 'name' | 'kind' | 'owner_name'>, existing?: LinkView) {
-    const accesses: LinkAccess[] = item.kind === 'folder' ? ['download', 'edit', 'file_drop'] : ['download'];
+    const accesses: LinkAccess[] = item.kind === 'folder' ? ['view', 'download', 'edit', 'file_drop'] : ['view', 'download'];
     const state = { access: existing?.access ?? 'download' as LinkAccess };
     const week = new Date(Date.now() + 7 * 86400000);
     const back = () => this.shareDialog(item);
@@ -1475,7 +1719,7 @@ class DrivikApp extends LitElement {
         ${existing?.has_password
           ? html`<label class="row small"><input type="checkbox" name="remove_password" /> Remove the password</label>`
           : nothing}
-        ${state.access === 'file_drop'
+        ${state.access === 'file_drop' || state.access === 'view'
           ? nothing
           : html`<div class="field"><label for="lm">Download limit (optional)</label>
               <input class="input" id="lm" name="max_downloads" type="number" min="1" max="10000" .value=${existing?.max_downloads ? String(existing.max_downloads) : ''} /></div>`}
@@ -1490,15 +1734,15 @@ class DrivikApp extends LitElement {
       </form>`);
   }
 
-  // Search
+  // Search, Recent and Starred
 
-  private renderSearch(q: string) {
+  private renderHits(title: string, icon: string, emptyTitle: string, emptyText: string) {
     return html`<section class="panel">
-        <div class="head"><h1 class="grow">Results for “${q}”</h1></div>
+        <div class="head"><h1 class="grow">${title}</h1></div>
         ${this.pageError ? this.renderError() : nothing}
         ${!this.loading && !this.results.length && !this.pageError
-          ? html`<div class="empty"><div class="shape-hero soft">${ic('search')}</div><h2>No matches</h2>
-              <p class="muted">Search looks at file and folder names in your drive.</p></div>`
+          ? html`<div class="empty"><div class="shape-hero soft">${ic(icon)}</div><h2>${emptyTitle}</h2>
+              <p class="muted">${emptyText}</p></div>`
           : nothing}
         ${this.renderList(this.results, true)}
       </section>
@@ -1666,7 +1910,11 @@ class DrivikApp extends LitElement {
   private enqueue(file: File, parentId: string | null, ownerId: string, conflict: Conflict, base = '/uploads') {
     this.uploads = [
       ...this.uploads,
-      { key: ++this.seq, base, file, name: file.name, parentId, ownerId, conflict, id: null, sent: 0, status: 'waiting', error: '', abort: null },
+      {
+        key: ++this.seq, base, file, name: file.name, parentId, ownerId, conflict,
+        shrink: base === '/uploads' && this.shrinkOptions?.enabled ? this.uploadShrink : '', shrinkNote: '',
+        id: null, sent: 0, status: 'waiting', error: '', abort: null,
+      },
     ];
     this.r();
   }
@@ -1726,8 +1974,16 @@ class DrivikApp extends LitElement {
         this.r();
       }
       if (u.status !== 'uploading') return;
-      await api<Item>('POST', `${u.base}/${u.id}/complete`);
+      const item = await api<Item>('POST', `${u.base}/${u.id}/complete`);
       u.status = 'done';
+      if (u.shrink) {
+        try {
+          await api('POST', `/items/${item.id}/shrink`, { level: u.shrink });
+          u.shrinkNote = `Queued for shrinking (${LEVEL_LABEL[u.shrink]}).`;
+        } catch (e) {
+          u.shrinkNote = `Not queued for shrinking: ${this.message(e)}`;
+        }
+      }
     } catch (e) {
       if (this.handleAuth(e)) {
         u.status = 'failed';
@@ -1771,6 +2027,327 @@ class DrivikApp extends LitElement {
     this.pump();
   }
 
+  /** "Shrink after upload", remembered in this browser. Changing it also applies to files still uploading. */
+  private shrinkPicker() {
+    if (!this.shrinkOptions?.enabled) return nothing;
+    const pending = this.uploads.filter((u) => u.base === '/uploads' && (u.status === 'waiting' || u.status === 'uploading'));
+    const level = this.uploadShrink;
+    return html`<div class="shrink-pick">
+      <label class="row small">${ic('compress')}<span class="grow">Shrink after upload</span>
+        <select class="input sm" aria-label="Shrink after upload" @change=${(e: Event) => {
+          const value = (e.target as HTMLSelectElement).value as Level | '';
+          this.uploadShrink = value;
+          localStorage.setItem('drivik.shrink', value);
+          for (const u of pending) u.shrink = value;
+          this.r();
+        }}>
+          <option value="" ?selected=${!level}>Off</option>
+          ${LEVELS.map((l) => html`<option value=${l} ?selected=${level === l}>${LEVEL_LABEL[l]}</option>`)}
+        </select></label>
+      ${level ? html`<p class="small muted flush">${pending.length ? levelHint(level, pending.map((u) => u.name)) : levelHint(level, [])}</p>` : nothing}
+    </div>`;
+  }
+
+  private canWrite(item: Item) {
+    const v = this.view.name;
+    return v === 'search' || v === 'recent' || v === 'starred' ? !!item.can_write
+      : v === 'shared' ? (item as SharedItem).role === 'editor' && this.me!.role !== 'readonly'
+      : !!this.listing?.can_write;
+  }
+
+  private shrinkDialog(item: Item) {
+    let level: Level = this.shrinkOptions?.default_level ?? 'low';
+    this.openDialog(() => html`<h2>Shrink “${item.name}”</h2>
+      <p class="muted small">Drivik makes a smaller copy. The original is kept for a while, so you can download or restore it from Details.</p>
+      <div class="group" role="group" aria-label="Level">
+        ${LEVELS.map((l) => html`<button type="button" class=${l === level ? 'on' : ''} aria-pressed=${l === level} @click=${() => {
+          level = l;
+          this.r();
+        }}>${LEVEL_LABEL[l]}</button>`)}
+      </div>
+      <p class="small ${lossy(level, item.name) ? '' : 'muted'}">${levelHint(level, [item.name])}</p>
+      ${this.dialogError ? html`<p class="error-text" role="alert">${this.dialogError}</p>` : nothing}
+      <div class="actions">
+        <button type="button" class="btn text" @click=${() => this.closeLayers()}>Cancel</button>
+        <button class="btn filled" ?disabled=${this.busy} @click=${() => this.act(async () => {
+          await api('POST', `/items/${item.id}/shrink`, { level });
+          this.closeLayers();
+          this.toast(`“${item.name}” is queued for shrinking.`);
+          this.showShrink(item);
+        })}>Shrink</button>
+      </div>`);
+  }
+
+  /** Opens Details on the item and loads its shrink state. */
+  private showShrink(item: Item) {
+    this.selected = item;
+    if (!this.showDetails) this.toggleDetails();
+    this.loadShrink(item);
+  }
+
+  private async loadShrink(item: Item) {
+    this.shrinkFetching = item.id;
+    const before = this.shrinkInfo?.id === item.id ? this.shrinkInfo.state.job?.status : undefined;
+    try {
+      const state = await api<ShrinkState>('GET', `/items/${item.id}/shrink`);
+      this.shrinkInfo = { id: item.id, state };
+      const status = state.job?.status;
+      clearTimeout(this.shrinkTimer);
+      if (status === 'queued' || status === 'running') {
+        this.shrinkTimer = window.setTimeout(() => {
+          if (this.selected?.id === item.id && this.showDetails) this.loadShrink(this.selected);
+        }, 2000);
+      } else if (before === 'queued' || before === 'running') {
+        await this.refreshSelected(item.id);
+      }
+    } catch {
+      // Clearing it would make the next render ask again, and again.
+      this.shrinkInfo = { id: item.id, state: { job: null, shrunk: null } };
+    } finally {
+      this.shrinkFetching = '';
+      this.r();
+    }
+  }
+
+  /** Reloads the page's items after a file's name or size changed, and the details if they show it. */
+  private async refreshSelected(id: string) {
+    await this.load();
+    if (this.selected?.id === id) this.selected = this.shown().find((i) => i.id === id) ?? this.selected;
+  }
+
+  private renderActivity(item: Item) {
+    // Viewers get no activity.
+    if (!this.canWrite(item) && item.owner_id !== this.me!.id && this.me!.role !== 'admin') return nothing;
+    if (this.activity?.id !== item.id) {
+      const now = { id: item.id, entries: null as ActivityEntry[] | null, error: '' };
+      this.activity = now;
+      api<ActivityEntry[]>('GET', `/items/${item.id}/activity`)
+        .then((entries) => (now.entries = entries))
+        .catch((e) => (now.error = this.message(e)))
+        .finally(() => this.r());
+    }
+    const { entries, error } = this.activity!;
+    return html`<div class="activity">
+      <h3 class="section-label">Activity</h3>
+      ${error ? html`<p class="small error-text">${error}</p>` : nothing}
+      ${entries?.length === 0 ? html`<p class="small muted">Nothing recorded yet.</p>` : nothing}
+      ${entries?.map((e) => html`<div class="act"><span>${e.who} ${ACTIVITY[e.action]?.(e.file ? `“${e.file}”` : 'this', e) ?? e.action}</span>
+        <span class="small muted" title=${dateTime(e.at)}>${ago(e.at)}</span></div>`)}
+    </div>`;
+  }
+
+  // Preview
+
+  private async preview(files: Viewer['files'], at: number, base = '/items', download = true) {
+    const first = !this.viewer;
+    const v: Viewer = {
+      files, at, base, download, info: null, text: '', truncated: false, error: '', unplayable: false,
+      opener: this.viewer ? this.viewer.opener : document.activeElement,
+    };
+    this.viewer = v;
+    this.closeLayers();
+    // The browser's Back button closes the preview, not the folder under it.
+    if (first) {
+      history.pushState(null, '');
+      this.updateComplete.then(() => this.querySelector<HTMLElement>('.viewer .close')?.focus());
+    }
+    const url = `${base}/${files[at].id}/preview`;
+    try {
+      v.info = await api<PreviewInfo>('GET', `${url}/info`);
+      if (v.info.view === 'text') Object.assign(v, await api<{ text: string; truncated: boolean }>('GET', `${url}/text`));
+    } catch (e) {
+      if (this.handleAuth(e)) return;
+      v.error = this.message(e);
+    }
+    this.r();
+  }
+
+  private closePreview() {
+    history.back();
+  }
+
+  private hidePreview() {
+    const opener = this.viewer?.opener;
+    this.viewer = null;
+    this.r();
+    if (opener instanceof HTMLElement) this.updateComplete.then(() => opener.focus());
+  }
+
+  private stepPreview(by: number) {
+    const v = this.viewer;
+    if (v && v.files[v.at + by]) this.preview(v.files, v.at + by, v.base, v.download);
+  }
+
+  private renderViewer() {
+    const v = this.viewer;
+    if (!v) return nothing;
+    const file = v.files[v.at];
+    const url = `/api/v1${v.base}/${file.id}`;
+    const many = v.files.length > 1;
+    const step = (by: number, icon: string, label: string) =>
+      html`<button class="icon-btn step" title=${label} aria-label=${label} ?disabled=${!v.files[v.at + by]} @click=${() => this.stepPreview(by)}>${ic(icon)}</button>`;
+    return html`<div class="viewer" role="dialog" aria-modal="true" aria-label="Preview of ${file.name}">
+      <header>
+        <button class="icon-btn close" title="Close" aria-label="Close preview" @click=${() => this.closePreview()}>${ic('close')}</button>
+        ${itemIcon({ kind: 'file', name: file.name })}
+        <div class="grow ellipsis"><b>${file.name}</b> <span class="muted small">${bytes(file.size)}${many ? ` · ${v.at + 1} of ${v.files.length}` : ''}</span></div>
+        ${v.download
+          ? html`<a class="btn tonal" href="${url}/content" download=${file.name}>${ic('download')} Download</a>`
+          : nothing}
+      </header>
+      <div class="stage">
+        ${many ? step(-1, 'back', 'Previous file') : nothing}
+        ${keyed(file.id, html`<div class="shown">${this.previewBody(v, file, url)}</div>`)}
+        ${many ? step(1, 'chev', 'Next file') : nothing}
+      </div>
+    </div>`;
+  }
+
+  private previewBody(v: Viewer, file: Viewer['files'][number], url: string) {
+    const failed = () => {
+      v.unplayable = true;
+      this.r();
+    };
+    const message = (text: string) => html`<div class="empty"><div class="shape-hero soft">${ic(KIND_ICON[fileKind({ kind: 'file', name: file.name })])}</div>
+      <h2>${text}</h2>${v.download ? html`<p class="muted">Download it to open it in another app.</p>` : nothing}</div>`;
+    if (v.error) return html`<div class="empty"><h2>${v.error}</h2></div>`;
+    if (!v.info) return html`<p class="muted" role="status">Opening…</p>`;
+    if (v.unplayable) return message('Your browser can’t play this file');
+    const { view, pages } = v.info;
+    if (view === 'pages') {
+      return html`<div class="pages ${pages > 1 ? 'many' : ''}">${Array.from({ length: pages }, (_, i) => html`<img loading="lazy"
+        alt=${pages > 1 ? `Page ${i + 1} of ${pages}` : file.name} src="${url}/preview/${i + 1}" />`)}</div>`;
+    }
+    if (view === 'video') {
+      // A codec the browser lacks can still play as sound with no picture.
+      return html`<video controls autoplay src="${url}/preview/stream" @error=${failed}
+        @loadedmetadata=${(e: Event) => (e.target as HTMLVideoElement).videoWidth || failed()}></video>`;
+    }
+    if (view === 'audio') return html`<audio controls autoplay src="${url}/preview/stream" @error=${failed}></audio>`;
+    if (view === 'text') {
+      return html`<pre tabindex="0">${v.text}</pre>${v.truncated ? html`<p class="muted small">Only the first megabyte is shown.</p>` : nothing}`;
+    }
+    return message('No preview for this file');
+  }
+
+  // Keyboard
+
+  private shortcutsDialog() {
+    this.openDialog(() => html`<h2>Keyboard shortcuts</h2>
+      <dl class="kv">${SHORTCUTS.map(([key, what]) => html`<dt><kbd>${key}</kbd></dt><dd>${what}</dd>`)}</dl>
+      <div class="actions"><button class="btn filled" @click=${() => this.closeLayers()}>Done</button></div>`);
+  }
+
+  private keyPressed(e: KeyboardEvent) {
+    if (e.key === 'Escape') {
+      if (this.dialog || this.menu || this.fabOpen) this.closeLayers();
+      else if (this.viewer) this.closePreview();
+      return;
+    }
+    const target = e.target instanceof HTMLElement ? e.target : document.body;
+    if (e.ctrlKey || e.metaKey || e.altKey || target.closest('input, textarea, select, video, audio')) return;
+    if (this.dialog || this.menu) return;
+    if (this.viewer) {
+      if (e.key === 'ArrowLeft') this.stepPreview(-1);
+      if (e.key === 'ArrowRight') this.stepPreview(1);
+      return;
+    }
+    if (!this.me || this.view.name === 'link' || this.view.name === 'password') return;
+    const row = target.closest<HTMLElement>('[data-item]');
+    const item = row ? this.shown().find((i) => i.id === row.dataset.item) : this.selected;
+    const done = this.shortcut(e.key, row, target === row, item ?? null);
+    if (done) e.preventDefault();
+  }
+
+  /** Runs the shortcut for a key. Returns whether there was one. */
+  private shortcut(key: string, row: HTMLElement | null, onRow: boolean, item: Item | null): boolean {
+    const k = key.length === 1 ? key.toLowerCase() : key;
+    if (k === '/') this.querySelector<HTMLInputElement>('.search input')?.focus();
+    else if (k === '?') this.shortcutsDialog();
+    else if (k === 'i') this.toggleDetails();
+    else if (k.startsWith('Arrow')) return this.moveFocus(k, row);
+    else if (k === 'Enter' && item && onRow) this.open(item);
+    else if (k === 's' && item && !this.listing?.admin_view) this.toggleStar(item);
+    else if (k === 'F2' && item && this.canWrite(item)) this.rename(item);
+    else if (k === 'Delete' && item && this.canWrite(item)) this.trash(item);
+    else if (k === 'n' && this.listing?.can_write) this.newFolder();
+    else if (k === 'u' && this.listing?.can_write) this.pick('pick-files');
+    else return false;
+    return true;
+  }
+
+  private moveFocus(key: string, from: HTMLElement | null): boolean {
+    const all = [...this.querySelectorAll<HTMLElement>('.panel [data-item]')];
+    const here = from ?? all.find((el) => el.dataset.item === this.selected?.id);
+    if (!all.length) return false;
+    let next: HTMLElement | undefined = all[0];
+    if (here && (key === 'ArrowLeft' || key === 'ArrowRight')) next = all[all.indexOf(here) + (key === 'ArrowLeft' ? -1 : 1)];
+    else if (here) {
+      const a = here.getBoundingClientRect();
+      const distance = (el: HTMLElement) => {
+        const b = el.getBoundingClientRect();
+        // The nearest row first, then the nearest item in it.
+        return Math.abs(b.top - a.top) * 1000 + Math.abs(b.left - a.left);
+      };
+      next = all
+        .filter((el) => (key === 'ArrowDown' ? el.getBoundingClientRect().top >= a.bottom : el.getBoundingClientRect().bottom <= a.top))
+        .sort((x, y) => distance(x) - distance(y))[0];
+    }
+    if (next) {
+      next.focus();
+      this.selected = this.shown().find((i) => i.id === next.dataset.item) ?? null;
+      this.r();
+    }
+    return true;
+  }
+
+  private renderShrink(item: Item) {
+    if (item.kind !== 'file' || item.trashed_at) return nothing;
+    if (this.shrinkInfo?.id !== item.id) {
+      if (this.shrinkFetching !== item.id) {
+        this.shrinkFetching = item.id;
+        queueMicrotask(() => this.loadShrink(item));
+      }
+      return nothing;
+    }
+    const { job, shrunk } = this.shrinkInfo.state;
+    const writable = this.canWrite(item);
+    const active = job?.status === 'queued' || job?.status === 'running';
+    const jobText = !job || (shrunk && job.status === 'done') ? ''
+      : job.status === 'queued' ? `Waiting to shrink (${LEVEL_LABEL[job.level]}).`
+      : job.status === 'running' ? `Shrinking (${LEVEL_LABEL[job.level]})… ${job.progress ? `${job.progress}%` : ''}`
+      : job.status === 'failed' ? `Shrinking failed: ${job.note ?? ''}`
+      : job.status === 'no_gain' ? `Kept as it was: ${job.note ?? ''}`
+      : job.status === 'cancelled' ? 'Shrinking was cancelled.' : '';
+    const restore = () => this.confirm(`Restore the original of “${item.name}”?`, 'The shrunk copy is deleted.', 'Restore', async () => {
+      await api('POST', `/items/${item.id}/original/restore`);
+      this.toast('The original is back.');
+      this.shrinkInfo = null;
+      await this.refreshSelected(item.id);
+    });
+    return html`<div class="shrink-box">
+      <h3 class="section-label">${ic('compress')} Shrinking</h3>
+      ${jobText ? html`<p class="small ${job?.status === 'failed' ? 'error-text' : 'muted'}">${jobText}</p>` : nothing}
+      ${shrunk
+        ? html`<dl class="kv">
+            <dt>Original</dt><dd>${bytes(shrunk.original_size)}</dd>
+            <dt>Now</dt><dd>${bytes(item.size)} (${saved(shrunk.original_size, item.size)}% smaller)</dd>
+            ${shrunk.level ? html`<dt>Level</dt><dd>${LEVEL_LABEL[shrunk.level]}</dd>` : nothing}
+          </dl>
+          ${shrunk.note ? html`<p class="small muted">${shrunk.note}</p>` : nothing}
+          ${shrunk.original_kept
+            ? html`<p class="small muted">${shrunk.keep_until ? `The original is kept until ${date(shrunk.keep_until)}.` : 'The original is kept.'}</p>
+              <div class="row wrap">
+                <a class="btn tonal" href="/api/v1/items/${item.id}/original" download>${ic('download')} Original</a>
+                ${writable ? html`<button class="btn text" @click=${restore}>${ic('restore')} Restore original</button>` : nothing}
+              </div>`
+            : html`<p class="small muted">The original was deleted.</p>`}`
+        : writable && !active && this.shrinkOptions?.enabled
+          ? html`<button class="btn text" @click=${() => this.shrinkDialog(item)}>${ic('compress')} Shrink…</button>`
+          : nothing}
+    </div>`;
+  }
+
   private renderUploads() {
     if (!this.uploads.length) return nothing;
     const active = this.uploads.filter((u) => u.status === 'waiting' || u.status === 'uploading').length;
@@ -1780,6 +2357,7 @@ class DrivikApp extends LitElement {
         <h3 class="grow">${active ? `Uploading ${active} ${active === 1 ? 'item' : 'items'}` : `${done} ${done === 1 ? 'upload' : 'uploads'} complete`}</h3>
         ${!active ? html`<button class="icon-btn" aria-label="Close uploads" @click=${() => { this.uploads = []; this.r(); }}>${ic('close')}</button>` : nothing}
       </div>
+      ${active ? this.shrinkPicker() : nothing}
       ${this.uploads.map((u) => {
         const frac = u.file.size ? u.sent / u.file.size : u.status === 'done' ? 1 : 0;
         return html`<div class="up">
@@ -1794,6 +2372,7 @@ class DrivikApp extends LitElement {
           ${u.status === 'uploading' ? wave(u.key, frac) : nothing}
           <div class="small flush ${u.status === 'failed' ? 'error-text' : 'muted'}">
             ${u.status === 'failed' ? u.error : u.status === 'waiting' ? `Waiting · ${bytes(u.file.size)}` : `${bytes(u.sent)} of ${bytes(u.file.size)}`}
+            ${u.shrinkNote ? html`<br />${u.shrinkNote}` : nothing}
           </div>
         </div>`;
       })}
@@ -1823,6 +2402,11 @@ class DrivikApp extends LitElement {
     };
     const uploadButton = html`<button class="btn filled" @click=${() => this.querySelector<HTMLInputElement>('#link-files')?.click()}>
       ${ic('upload')} Upload files</button>`;
+    const downloads = info?.access === 'download' || info?.access === 'edit';
+    const openFile = (id: string) => {
+      const files = this.linkListing?.items.filter((i) => i.kind === 'file') ?? [{ id, name: info!.name!, size: info!.size ?? 0 }];
+      this.preview(files, files.findIndex((f) => f.id === id), `${base}/items`, downloads);
+    };
     let body: TemplateResult | typeof nothing = nothing;
     if (this.pageError) {
       body = html`<div class="empty"><div class="shape-hero soft">${ic('link')}</div><h2>Link not available</h2>
@@ -1839,7 +2423,12 @@ class DrivikApp extends LitElement {
     } else if (info?.kind === 'file') {
       body = html`<div class="empty">${itemIcon({ kind: 'file', name: info.name! })}
         <h2>${info.name}</h2><p class="muted">${bytes(info.size ?? 0)}</p>
-        <a class="btn filled" href="/api/v1${base}/items/${info.item_id}/content" download>${ic('download')} Download</a></div>`;
+        <div class="row center">
+          ${info.can_preview ? html`<button class="btn filled" @click=${() => openFile(info.item_id!)}>${ic('eye')} Open</button>` : nothing}
+          ${downloads
+            ? html`<a class="btn ${info.can_preview ? 'tonal' : 'filled'}" href="/api/v1${base}/items/${info.item_id}/content" download>${ic('download')} Download</a>`
+            : nothing}
+        </div></div>`;
     } else if (info?.access === 'file_drop') {
       body = html`<div class="empty"><div class="shape-hero soft">${ic('upload')}</div>
         <h2>Send files to “${info.name}”</h2>
@@ -1847,7 +2436,7 @@ class DrivikApp extends LitElement {
     } else if (info && this.linkListing) {
       const l = this.linkListing;
       const editable = info.access === 'edit';
-      const open = (i: PublicItem) => i.kind === 'folder' && this.go(`${base}?f=${i.id}`);
+      const open = (i: PublicItem) => (i.kind === 'folder' ? this.go(`${base}?f=${i.id}`) : info.can_preview && openFile(i.id));
       body = html`<div class="head">
           <nav class="crumbs" aria-label="Folder path">
             <a href=${base} @click=${this.nav}>${info.name}</a>
@@ -1859,13 +2448,13 @@ class DrivikApp extends LitElement {
         ${l.items.length
           ? html`<div class="table-wrap"><table>
               <thead><tr><th>Name</th><th>Modified</th><th>Size</th><th></th></tr></thead>
-              <tbody>${l.items.map((i) => html`<tr class=${i.kind === 'folder' ? 'click' : ''} tabindex="0"
-                  @click=${() => open(i)} @keydown=${(e: KeyboardEvent) => e.key === 'Enter' && open(i)}>
+              <tbody>${l.items.map((i) => html`<tr class=${i.kind === 'folder' || info.can_preview ? 'click' : ''} tabindex="0"
+                  @click=${() => open(i)} @keydown=${(e: KeyboardEvent) => e.key === 'Enter' && e.target === e.currentTarget && open(i)}>
                 <td class="wrap"><div class="namecell">${itemIcon(i)}<span>${i.name}</span></div></td>
                 <td class="muted">${date(i.updated_at)}</td>
                 <td class="muted">${i.kind === 'folder' ? '—' : bytes(i.size)}</td>
                 <td @click=${(e: Event) => e.stopPropagation()}><div class="row end nowrap">
-                  ${i.kind === 'file'
+                  ${i.kind === 'file' && downloads
                     ? html`<a class="icon-btn" href="/api/v1${base}/items/${i.id}/content" download title="Download" aria-label="Download ${i.name}">${ic('download')}</a>`
                     : nothing}
                   ${editable
@@ -1884,7 +2473,7 @@ class DrivikApp extends LitElement {
               </tr>`)}</tbody></table></div>`
           : nothing}`;
     }
-    return html`<div class="link-page">
+    return html`<div class="link-page" ?inert=${!!this.viewer}>
         <header class="topbar"><span class="logo"><span class="mark">${ic('folder')}</span><span>Drivik</span></span>
           <div class="grow"></div>
           <button class="icon-btn" title="Theme" aria-label="Toggle dark mode" @click=${() => this.toggleTheme()}>${ic('dark')}</button></header>
@@ -1895,6 +2484,7 @@ class DrivikApp extends LitElement {
             : nothing}
         </main>
       </div>
+      ${this.renderViewer()}
       ${this.dialog
         ? html`<div class="scrim" @click=${(e: Event) => e.target === e.currentTarget && this.closeLayers()}>
             <div class="dialog" role="dialog" aria-modal="true">${this.dialog()}</div></div>`
@@ -1968,6 +2558,7 @@ class DrivikApp extends LitElement {
           ${tabLink('/admin/users', 'people', 'Users', tab === 'users')}
           ${tabLink('/admin/access', 'shared', 'Access', tab === 'access')}
           ${tabLink('/admin/links', 'link', 'Links', tab === 'links')}
+          ${tabLink('/admin/jobs', 'compress', 'Jobs', tab === 'jobs')}
           ${tabLink('/admin/audit', 'history', 'Audit log', tab === 'audit')}
           ${tabLink('/admin/settings', 'settings', 'Settings', tab === 'settings')}
         </div>
@@ -1977,6 +2568,7 @@ class DrivikApp extends LitElement {
       ${tab === 'users' ? this.renderUsers() : nothing}
       ${tab === 'access' ? this.renderAccess() : nothing}
       ${tab === 'links' ? this.renderLinks() : nothing}
+      ${tab === 'jobs' ? this.renderJobs() : nothing}
       ${tab === 'audit' ? this.renderAudit() : nothing}
       ${tab === 'settings' ? this.renderSettings() : nothing}
     </section>`;
@@ -2005,7 +2597,16 @@ class DrivikApp extends LitElement {
           @keydown=${(e: KeyboardEvent) => e.key === 'Enter' && this.go('/admin/links')}>
           <div class="row muted">${ic('link')}<b>Share links</b></div>
           <div class="v">${o.links_active}</div><div class="muted small">active · ${o.links_pending} waiting for approval</div></div>
+        <div class="stat click" role="button" tabindex="0" @click=${() => this.go('/admin/jobs')}
+          @keydown=${(e: KeyboardEvent) => e.key === 'Enter' && this.go('/admin/jobs')}>
+          <div class="row muted">${ic('compress')}<b>Shrink jobs</b></div>
+          <div class="v">${o.jobs_running}</div><div class="muted small">running · ${o.jobs_queued} waiting</div></div>
       </div>
+      ${o.hw_missing
+        ? html`<div class="notice warn">${ic('warn')}<div class="grow">Hardware video encoding is set to ${o.hw_missing.toUpperCase()},
+            but it was not found when Drivik started, so video shrink jobs fail. Pass the GPU to the container or change the setting.</div>
+            <button class="btn text" @click=${() => this.go('/admin/settings')}>Settings</button></div>`
+        : nothing}
       ${o.links_pending
         ? html`<div class="notice warn">${ic('link')}<div class="grow">${o.links_pending} ${o.links_pending === 1 ? 'link waits' : 'links wait'} for your approval.</div>
             <button class="btn text" @click=${() => this.go('/admin/links')}>Review</button></div>`
@@ -2123,6 +2724,45 @@ class DrivikApp extends LitElement {
                   : nothing}</td>
               </tr>`)}</tbody></table></div>`
           : nothing}`;
+  }
+
+  private renderJobs() {
+    const tab = (t: 'active' | 'history', label: string) =>
+      html`<button class=${this.jobTab === t ? 'on' : ''} aria-pressed=${this.jobTab === t} @click=${() => {
+        this.jobTab = t;
+        this.load();
+      }}>${label}</button>`;
+    const act = (j: JobView, what: 'cancel' | 'retry') => this.act(async () => {
+      await api('POST', `/admin/jobs/${j.id}/${what}`);
+      this.toast(what === 'cancel' ? `Cancelled shrinking “${j.item_name}”.` : `“${j.item_name}” is queued again.`);
+      await this.load();
+    });
+    const status = (j: JobView) => {
+      const cls = j.status === 'done' ? 'ok' : j.status === 'failed' ? 'err' : j.status === 'running' ? 'pri' : '';
+      return html`<span class="tag ${cls}">${JOB_TAG[j.status]}${j.status === 'running' && j.progress ? ` ${j.progress}%` : ''}</span>`;
+    };
+    return html`
+      <div class="group mb" role="group" aria-label="Job list">${tab('active', 'Running and waiting')}${tab('history', 'Finished')}</div>
+      ${!this.loading && !this.jobs.length ? html`<p class="muted">No jobs here.</p>` : nothing}
+      ${this.jobs.length
+        ? html`<div class="table-wrap"><table>
+            <thead><tr><th>File</th><th>Owner</th><th>Level</th><th>Status</th><th>Size</th><th>Asked</th><th></th></tr></thead>
+            <tbody>${this.jobs.map((j) => html`<tr>
+              <td class="wrap"><div class="namecell">${itemIcon({ kind: 'file', name: j.item_name })}<span>${j.item_name}</span></div>
+                ${j.note && j.status !== 'running' ? html`<div class="small muted">${j.note}</div>` : nothing}</td>
+              <td class="muted">${j.owner_name}</td>
+              <td class="muted">${LEVEL_LABEL[j.level]}</td>
+              <td>${status(j)}</td>
+              <td class="muted nowrap">${j.output_size !== null
+                ? `${bytes(j.original_size)} → ${bytes(j.output_size)} (${saved(j.original_size, j.output_size)}%)`
+                : bytes(j.original_size)}</td>
+              <td class="muted small">${j.requested_by ?? '—'}<br />${dateTime(j.created_at)}</td>
+              <td><div class="row end nowrap">
+                ${j.status === 'queued' || j.status === 'running' ? html`<button class="btn text" @click=${() => act(j, 'cancel')}>Cancel</button>` : nothing}
+                ${j.status === 'failed' || j.status === 'cancelled' ? html`<button class="btn text" @click=${() => act(j, 'retry')}>Retry</button>` : nothing}
+              </div></td>
+            </tr>`)}</tbody></table></div>`
+        : nothing}`;
   }
 
   private renderUsers() {
@@ -2309,7 +2949,7 @@ class DrivikApp extends LitElement {
               ['', 'All actions'], ['sign_', 'Sign-in and sign-out'], ['account.', 'Lockouts'], ['session.', 'Sessions'],
               ['password.', 'Password changes'], ['user.', 'User management'], ['admin.access', 'Admin access'],
               ['file.', 'Files'], ['folder.', 'Folders'], ['item.', 'Items'], ['trash.', 'Trash'],
-              ['share.', 'Sharing'], ['link.', 'Share links'],
+              ['share.', 'Sharing'], ['link.', 'Share links'], ['shrink.', 'Shrinking'], ['job.', 'Shrink jobs'],
               ['settings.', 'Settings'], ['audit.', 'Audit exports'], ['setup', 'Setup'],
             ].map(
               ([v, label]) => html`<option value=${v} ?selected=${f.action === v}>${label}</option>`,
@@ -2373,13 +3013,22 @@ class DrivikApp extends LitElement {
         session_idle_hours: Number(f.session_idle_hours),
         link_max_days: Number(f.link_max_days),
         link_password_required: f.link_password_required === 'on',
+        shrink_enabled: f.shrink_enabled === 'on',
+        shrink_default_level: f.shrink_default_level as Level,
+        original_policy: f.original_policy as Settings['original_policy'],
+        original_keep_days: Number(f.original_keep_days),
+        strip_metadata: f.strip_metadata === 'on',
+        shrink_generic_zstd: f.shrink_generic_zstd === 'on',
+        shrink_workers: Number(f.shrink_workers),
+        hw_accel: f.hw_accel,
       };
       this.act(async () => {
         this.settings = await api<Settings>('PUT', '/admin/settings', next);
+        this.shrinkOptions = { enabled: next.shrink_enabled, default_level: next.shrink_default_level };
         this.toast('Settings saved.');
       });
     };
-    const row = (name: 'trash_days' | 'audit_days' | 'session_idle_hours' | 'link_max_days', title: string, help: string, min: number, max: number, unit: string) =>
+    const row = (name: 'trash_days' | 'audit_days' | 'session_idle_hours' | 'link_max_days' | 'original_keep_days' | 'shrink_workers', title: string, help: string, min: number, max: number, unit: string) =>
       html`<div class="setting"><div class="txt"><b>${title}</b><span class="muted small">${help}</span></div>
         <input class="input sm" type="number" name=${name} min=${min} max=${max} required .value=${String(s[name])} aria-label=${title} />
         <span class="muted">${unit}</span></div>`;
@@ -2399,6 +3048,41 @@ class DrivikApp extends LitElement {
         <label class="setting"><div class="txt"><b>Require a password</b>
           <span class="muted small">Every new or changed link must have a password.</span></div>
           <input type="checkbox" name="link_password_required" ?checked=${s.link_password_required} /></label>
+      </div>
+      <div class="card-block">
+        <h3>${ic('compress')} Shrinking</h3>
+        <label class="setting"><div class="txt"><b>Allow shrinking</b>
+          <span class="muted small">Users can shrink files when uploading or from a file's menu.</span></div>
+          <input type="checkbox" name="shrink_enabled" ?checked=${s.shrink_enabled} /></label>
+        <div class="setting"><div class="txt"><b>Default level</b>
+          <span class="muted small">Low keeps full quality for most files. Medium and above make photos, videos and PDFs smaller by lowering their quality a little.</span></div>
+          <select class="input sm" name="shrink_default_level" aria-label="Default level">
+            ${LEVELS.map((l) => html`<option value=${l} ?selected=${s.shrink_default_level === l}>${LEVEL_LABEL[l]}</option>`)}
+          </select></div>
+        <div class="setting"><div class="txt"><b>Originals</b>
+          <span class="muted small">What happens to a file's original once its shrunk copy is ready.</span></div>
+          <select class="input sm" name="original_policy" aria-label="Originals">
+            <option value="keep_days" ?selected=${s.original_policy === 'keep_days'}>Keep for a while</option>
+            <option value="keep" ?selected=${s.original_policy === 'keep'}>Keep</option>
+            <option value="replace" ?selected=${s.original_policy === 'replace'}>Delete</option>
+          </select></div>
+        ${row('original_keep_days', 'Keep originals for', 'Used with "Keep for a while". 1 to 365.', 1, 365, 'days')}
+        <label class="setting"><div class="txt"><b>Remove metadata</b>
+          <span class="muted small">Removes location, camera and author details from photos, videos and PDFs while shrinking.</span></div>
+          <input type="checkbox" name="strip_metadata" ?checked=${s.strip_metadata} /></label>
+        <label class="setting"><div class="txt"><b>Shrink other files into .zst</b>
+          <span class="muted small">Files without a dedicated shrinker become .zst archives, which people must unpack to open.</span></div>
+          <input type="checkbox" name="shrink_generic_zstd" ?checked=${s.shrink_generic_zstd} /></label>
+        ${row('shrink_workers', 'Files at a time', 'How many files are shrunk at once. Video uses many CPU cores. 1 to 6.', 1, 6, 'files')}
+        <div class="setting"><div class="txt"><b>Hardware video encoding</b>
+          <span class="muted small">Only encoders found when Drivik started can be chosen.</span></div>
+          <select class="input sm" name="hw_accel" aria-label="Hardware video encoding">
+            <option value="off" ?selected=${s.hw_accel === 'off'}>Off</option>
+            ${(s.hw_detected ?? []).map((h) => html`<option value=${h} ?selected=${s.hw_accel === h}>${h.toUpperCase()}</option>`)}
+            ${s.hw_accel !== 'off' && !(s.hw_detected ?? []).includes(s.hw_accel)
+              ? html`<option value=${s.hw_accel} selected>${s.hw_accel.toUpperCase()} (not found)</option>`
+              : nothing}
+          </select></div>
       </div>
       <div class="row end">
         <button class="btn filled" ?disabled=${this.busy}>Save settings</button>
