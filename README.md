@@ -138,25 +138,9 @@ around ten users and terabytes of data on modest hardware.
 
 ## Screenshots
 
-| | |
-|---|---|
-| ![Sign in](docs/screenshots/02-login.png) **Sign in** | ![First-run setup](docs/screenshots/01-setup.png) **First-run setup with a one-time code** |
-| ![New menu](docs/screenshots/04-new-menu.png) **New folder, upload files or a whole folder** | ![Upload progress](docs/screenshots/14-upload-progress.png) **Resumable uploads with live progress** |
-| ![Folder with details](docs/screenshots/07-folder-details.png) **Folders and the details panel** | ![Name clash](docs/screenshots/06-name-conflict.png) **Replace, keep both or skip on name clashes** |
-| ![Item menu](docs/screenshots/09-item-menu.png) **Download, rename, move, trash** | ![Move dialog](docs/screenshots/10-move-dialog.png) **Move to another folder** |
-| ![List view, dark](docs/screenshots/13-list-dark.png) **List layout in dark mode** | ![Search](docs/screenshots/12-search.png) **Filename search** |
-| ![Trash](docs/screenshots/11-trash.png) **Trash with restore** | ![Sessions](docs/screenshots/23-sessions.png) **Your signed-in devices** |
-| ![Admin overview](docs/screenshots/20-admin-overview.png) **Admin overview** | ![Users](docs/screenshots/18-users.png) **Users and roles** |
-| ![Add user](docs/screenshots/15-add-user.png) **Add a user** | ![Temporary password](docs/screenshots/16-temp-password.png) **A temporary password, shown once** |
-| ![First sign-in](docs/screenshots/17-first-sign-in.png) **New users choose their own password** | ![Admin viewing a drive](docs/screenshots/19-admin-views-drive.png) **Admins can open any drive, and it is audited** |
-| ![Audit log](docs/screenshots/21-audit-log.png) **Audit log with filters and CSV export** | ![Settings](docs/screenshots/22-settings.png) **Retention and session settings** |
-| ![Share dialog](docs/screenshots/24-share-dialog.png) **Share with people, see links** | ![Shared with me](docs/screenshots/25-shared-with-me.png) **Shared with me** |
-| ![Request a link](docs/screenshots/26-request-link.png) **Ask for a share link** | ![Link approval](docs/screenshots/27-link-approval.png) **Admins approve every link** |
-| ![Public link](docs/screenshots/28-public-link.png) **What a visitor sees** | ![Access](docs/screenshots/29-admin-access.png) **Everything shared, in one place** |
-| ![Shrunk file](docs/screenshots/30-shrunk-details.png) **A shrunk file, with its original kept** | ![Jobs](docs/screenshots/31-jobs.png) **Shrink jobs** |
-| ![Picture preview](docs/screenshots/32-preview-picture.png) **Pictures open in the browser** | ![PDF preview](docs/screenshots/33-preview-pdf.png) **PDFs too, page by page** |
-| ![Recent](docs/screenshots/34-recent.png) **Recent files** | ![Activity](docs/screenshots/35-activity.png) **Who did what with a file** |
-| ![View-only link](docs/screenshots/36-view-only-link.png) **A view-only link has no download button** | ![App password](docs/screenshots/37-app-password.png) **An app password for each device** |
+| | | |
+|---|---|---|
+| ![List view, dark](docs/screenshots/13-list-dark.png) **List layout in dark mode** | ![Share dialog](docs/screenshots/24-share-dialog.png) **Share with people and links** | ![Admin overview](docs/screenshots/20-admin-overview.png) **Admin overview** |
 
 ## How it works
 
