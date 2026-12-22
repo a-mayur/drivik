@@ -1117,7 +1117,7 @@ class DrivikApp extends LitElement {
         </nav>
         <div class="main">
           <header class="topbar">
-            <a class="logo" href="/drive" @click=${this.nav}><span class="mark">${ic('folder')}</span><span>Drivik</span></a>
+            <a class="logo" href="/drive" @click=${this.nav}><span class="mark"></span><span>Drivik</span></a>
             <form class="search" role="search" @submit=${(e: Event) => {
               const q = this.form(e).q.trim();
               if (q) this.go(`/search?q=${encodeURIComponent(q)}`);
@@ -2489,7 +2489,7 @@ class DrivikApp extends LitElement {
           : nothing}`;
     }
     return html`<div class="link-page" ?inert=${!!this.viewer}>
-        <header class="topbar"><span class="logo"><span class="mark">${ic('folder')}</span><span>Drivik</span></span>
+        <header class="topbar"><span class="logo"><span class="mark"></span><span>Drivik</span></span>
           <div class="grow"></div>
           <button class="icon-btn" title="Theme" aria-label="Toggle dark mode" @click=${() => this.toggleTheme()}>${ic('dark')}</button></header>
         <main class="panel">${body}

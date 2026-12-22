@@ -12,7 +12,7 @@ await build({
   outdir: 'dist',
   legalComments: 'eof',
 });
-await build({ entryPoints: { app: 'src/styles.css' }, bundle: true, minify: true, outdir: 'dist', external: ['/fonts/*'] });
+await build({ entryPoints: { app: 'src/styles.css' }, bundle: true, minify: true, outdir: 'dist', external: ['/fonts/*', '/favicon.svg*'] });
 cpSync('static/index.html', 'dist/index.html');
 cpSync('static/favicon.svg', 'dist/favicon.svg');
 cpSync('static/fonts/roboto-400.woff2', 'dist/fonts/roboto-400.woff2');

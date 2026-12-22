@@ -770,11 +770,11 @@ Releases are built only when a version tag is pushed. Nothing runs on ordinary p
 2. Tag and push:
 
    ```bash
-   git tag -a v0.5.0 -m "Drivik v0.5.0"
+   git tag -a v0.5.1 -m "Drivik v0.5.1"
    ```
 
    ```bash
-   git push origin v0.5.0
+   git push origin v0.5.1
    ```
 
 The [Release workflow](.github/workflows/release.yml) then:

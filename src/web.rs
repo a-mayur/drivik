@@ -31,6 +31,7 @@ fn asset(body: &'static [u8], content_type: &'static str, cache: &'static str) -
 
 pub async fn static_file(req: Request) -> Response {
     const REVALIDATE: &str = "no-cache";
+    // Browsers keep these for a week: a new icon needs a new `?v=` in index.html and styles.css.
     const LONG: &str = "public, max-age=604800";
     match req.uri().path() {
         "/app.js" => asset(APP_JS, "text/javascript; charset=utf-8", REVALIDATE),
