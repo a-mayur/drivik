@@ -2,10 +2,12 @@ mod access;
 mod activity;
 mod admin;
 mod app;
+mod app_passwords;
 mod audit;
 mod auth;
 mod config;
 mod crypto;
+mod dav;
 mod db;
 mod error;
 mod items;
@@ -21,7 +23,7 @@ mod tls;
 mod uploads;
 mod web;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, RwLock};
@@ -30,9 +32,10 @@ use std::time::Duration;
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
 use axum::middleware::{from_fn, from_fn_with_state};
-use axum::routing::{delete, get, patch, post, put};
+use axum::routing::{any, delete, get, patch, post, put};
 
 use app::{App, AppState, Settings};
+use auth::Attempts;
 use config::Config;
 use crypto::MasterKey;
 use storage::Storage;
@@ -125,12 +128,14 @@ async fn run() -> Result<(), String> {
         setup_code: Mutex::new(setup_code),
         tls_self_signed: tls.self_signed,
         dummy_hash,
-        login_attempts: Mutex::new(HashMap::new()),
+        login_attempts: Attempts::default(),
         busy_uploads: Mutex::new(HashSet::new()),
-        link_attempts: Mutex::new(HashMap::new()),
+        link_attempts: Attempts::default(),
         shrink: shrinker,
         renderers: Arc::new(tokio::sync::Semaphore::new(previews::RENDERERS)),
-        previews_seen: Mutex::new(HashMap::new()),
+        previews_seen: Attempts::default(),
+        dav_refusals: Attempts::default(),
+        dav_locks: dav::Locks::default(),
     });
     tokio::spawn(jobs::run(app.clone()));
     tokio::spawn(shrink::run(app.clone()));
@@ -141,12 +146,21 @@ async fn run() -> Result<(), String> {
         "Drivik {} listening on https://{bind}",
         env!("CARGO_PKG_VERSION")
     );
-    axum_server::bind_rustls(bind, tls.config)
-        .handle(handle)
+    let mut server = axum_server::bind_rustls(bind, tls.config).handle(handle);
+    // The default windows of 1 MiB leave uploads over HTTP/2 waiting most of the time.
+    server
+        .http_builder()
+        .http2()
+        .initial_stream_window_size(HTTP2_WINDOW)
+        .initial_connection_window_size(HTTP2_WINDOW);
+    server
         .serve(router(app).into_make_service_with_connect_info::<SocketAddr>())
         .await
         .map_err(|e| format!("server error: {e}"))
 }
+
+/// How much of an upload may be on its way before the server has read it.
+const HTTP2_WINDOW: u32 = 4 << 20;
 
 fn router(app: AppState) -> Router {
     let admin = Router::new()
@@ -156,6 +170,7 @@ fn router(app: AppState) -> Router {
         .route("/users/{id}/password", post(admin::reset_password))
         .route("/users/{id}/sessions", get(admin::user_sessions))
         .route("/users/{id}/sessions/revoke", post(admin::revoke_sessions))
+        .route("/users/{id}/app-passwords", get(app_passwords::of_user))
         .route(
             "/settings",
             get(admin::get_settings).put(admin::put_settings),
@@ -175,6 +190,11 @@ fn router(app: AppState) -> Router {
         .route("/me", get(auth::me))
         .route("/me/sessions", get(auth::my_sessions))
         .route("/me/sessions/{id}", delete(auth::revoke_my_session))
+        .route(
+            "/me/app-passwords",
+            get(app_passwords::mine).post(app_passwords::create),
+        )
+        .route("/me/app-passwords/{id}", delete(app_passwords::revoke))
         .route("/auth/logout", post(auth::logout))
         .route("/auth/password", post(auth::change_password))
         .route("/folders", post(items::create_folder))
@@ -268,6 +288,9 @@ fn router(app: AppState) -> Router {
 
     Router::new()
         .nest("/api/v1", api)
+        .route("/dav", any(dav::handle))
+        .route("/dav/", any(dav::handle))
+        .route("/dav/{*path}", any(dav::handle))
         .route("/healthz", get(|| async { "ok" }))
         .fallback(web::static_file)
         .layer(DefaultBodyLimit::max(64 * 1024))

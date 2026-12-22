@@ -9,6 +9,7 @@ use uuid::Uuid;
 use crate::app::AppState;
 use crate::audit::{self, Actor, Client, Outcome};
 use crate::auth::{check_display_name, check_password_rules, check_username, hash_password};
+use crate::crypto::random_chars;
 use crate::error::{AppError, AppResult};
 
 pub async fn admin_exists(db: &sqlx::PgPool) -> Result<bool, sqlx::Error> {
@@ -18,12 +19,7 @@ pub async fn admin_exists(db: &sqlx::PgPool) -> Result<bool, sqlx::Error> {
 }
 
 pub fn new_setup_code() -> String {
-    use rand::Rng;
-    const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-    let mut rng = rand::rngs::OsRng;
-    let chars: String = (0..16)
-        .map(|_| ALPHABET[rng.gen_range(0..ALPHABET.len())] as char)
-        .collect();
+    let chars = random_chars(b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789", 16);
     format!(
         "{}-{}-{}-{}",
         &chars[0..4],

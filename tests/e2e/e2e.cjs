@@ -7,6 +7,7 @@ const { chromium } = require('playwright');
 const fs = require('fs');
 const os = require('os');
 const crypto = require('crypto');
+const https = require('https');
 const { execFileSync } = require('child_process');
 const path = require('path');
 
@@ -177,6 +178,16 @@ async function newContext(browser) {
   await page.click('.uploads button[aria-label="Close uploads"]');
   await page.waitForSelector('.card:has-text("Lake sunrise (1).jpg")');
   check(true, 'keep both creates a numbered copy');
+
+  // As a Mac sends it: the accent is a character of its own.
+  const macFile = { name: 'Cafe\u0301.txt', mimeType: 'text/plain', buffer: Buffer.from('menu') };
+  await page.setInputFiles('#pick-files', macFile);
+  await waitUploads(page);
+  await page.click('.uploads button[aria-label="Close uploads"]');
+  await page.setInputFiles('#pick-files', macFile);
+  await page.waitForSelector('.dialog button:has-text("Replace")', { timeout: 5000 });
+  await page.click('.dialog button:has-text("Skip them")');
+  check(true, 'an accented name from a Mac is recognised as taken');
 
   await page.click('.card:has-text("Harbor at dusk.png")');
   if (!(await page.$('.side'))) await page.click('button[aria-label="Toggle details"]');
@@ -714,6 +725,141 @@ async function newContext(browser) {
   await page.click('button:has-text("Save settings")');
   await page.waitForSelector('.snack:has-text("Settings saved")');
   check(true, 'settings saved');
+
+  const dav = (user, password, method, file, { body, ...headers } = {}) =>
+    page.request.fetch(BASE + '/dav' + encodeURI(file), {
+      method,
+      data: body,
+      headers: { Authorization: 'Basic ' + Buffer.from(`${user}:${password}`).toString('base64'), ...headers },
+    });
+  check((await dav('alex', 'x', 'PROPFIND', '/')).status() === 404, 'WebDAV is off until an admin turns it on');
+  await page.check('input[name="webdav_enabled"]');
+  await page.click('button:has-text("Save settings")');
+  await page.waitForFunction(async () => (await (await fetch('/api/v1/me/app-passwords')).json()).enabled);
+
+  const newPassword = async (p, name, readOnly, shots) => {
+    await p.goto(BASE + '/drive');
+    await p.click('.avatar');
+    await p.getByRole('menuitem', { name: 'App passwords', exact: true }).click();
+    await p.fill('#ap-name', name);
+    if (readOnly) await p.check('.dialog input[name="read_only"]');
+    await p.click('.dialog button:has-text("Create password")');
+    const password = await p.textContent('.dialog .secret');
+    if (shots) await shot(p, '37-app-password');
+    await p.click('.dialog button:has-text("Done")');
+    await p.waitForSelector(`.dialog b:has-text("${name}")`);
+    await p.click('.dialog button:has-text("Close")');
+    return password;
+  };
+  const laptop = await newPassword(page, 'Work laptop', false, true);
+  const tv = await newPassword(page, 'Living room TV', true);
+  const phone = await newPassword(p2, 'Phone', false);
+  check(laptop.length === 24, 'an app password is shown once');
+  check((await dav('alex', ADMIN_PW, 'PROPFIND', '/')).status() === 401 && (await dav('priya', laptop, 'PROPFIND', '/')).status() === 401, 'WebDAV wants the app password of the same user');
+
+  const letter = crypto.randomBytes(3_000_000);
+  const sent = await dav('alex', laptop, 'PUT', '/My files/Letter.bin', { body: letter, 'Content-Type': 'application/octet-stream' });
+  const received = await dav('alex', laptop, 'GET', '/My files/Letter.bin');
+  check(sent.status() === 201 && letter.equals(await received.body()), 'a file sent over WebDAV comes back unchanged');
+  check(received.headers()['content-security-policy'].startsWith('sandbox'), 'files opened from /dav cannot run scripts');
+  const letterId = (await apiCall(page, 'GET', '/search?q=Letter.bin')).body[0].id;
+  check((await dav('alex', tv, 'GET', '/My files/Letter.bin')).ok() && (await dav('alex', tv, 'DELETE', '/My files/Letter.bin')).status() === 405, 'a read-only app password only reads');
+
+  await apiCall(page, 'PUT', `/items/${letterId}/shares/${priyaId}`, { role: 'viewer' });
+  const sharedLetter = '/Shared with me/alex/Letter.bin';
+  check((await dav('priya', phone, 'GET', sharedLetter)).ok() && (await dav('priya', phone, 'PUT', sharedLetter, { body: 'x' })).status() === 403, 'a viewer reads a shared file but cannot change it');
+  await apiCall(page, 'PUT', `/items/${letterId}/shares/${priyaId}`, { role: 'editor' });
+  check((await dav('priya', phone, 'PUT', sharedLetter, { body: 'from Priya' })).status() === 204 && (await dav('alex', laptop, 'GET', '/My files/Letter.bin').then((r) => r.text())) === 'from Priya', 'an editor replaces a shared file');
+  check((await dav('priya', phone, 'DELETE', sharedLetter)).status() === 403 && (await dav('priya', phone, 'GET', '/My files/Letter.bin')).status() === 404, 'a shared file cannot be deleted, and private paths stay private');
+  await dav('alex', laptop, 'PUT', '/My files/Letter.tmp', { body: 'saved again' });
+  await dav('alex', laptop, 'MOVE', '/My files/Letter.tmp', { Destination: BASE + '/dav/My%20files/Letter.bin' });
+  check((await dav('priya', phone, 'GET', sharedLetter).then((r) => r.text())) === 'saved again', 'saving through a temporary file keeps the shares');
+  const lockBody = '<lockinfo xmlns="DAV:"><lockscope><exclusive/></lockscope><locktype><write/></locktype></lockinfo>';
+  check((await dav('priya', phone, 'LOCK', sharedLetter, { body: lockBody })).ok() && (await dav('alex', laptop, 'PUT', '/My files/Letter.bin', { body: 'x' })).status() === 423, 'a file locked by one person cannot be changed by another');
+  await dav('alex', laptop, 'MKCOL', '/My files/From laptop');
+  await dav('alex', laptop, 'DELETE', '/My files/From laptop');
+  const trashed = async (name) => (await apiCall(page, 'GET', '/trash')).body.filter((i) => i.name === name).map((i) => i.size);
+  check((await trashed('From laptop')).length === 1, 'deleting over WebDAV goes to the trash');
+
+  const put = async (user, password, file, body) => (await dav(user, password, 'PUT', file, { body })).status();
+  const text = async (user, password, file) => (await dav(user, password, 'GET', file)).text();
+  const copy = async (method, user, password, from, to) =>
+    (await dav(user, password, method, from, { Destination: BASE + '/dav' + encodeURI(to) })).status();
+
+  const alexId = (await apiCall(page, 'GET', '/me')).body.id;
+  const both = [];
+  for (const [p, user, password] of [[page, 'alex', laptop], [p2, 'priya', phone]]) {
+    await dav(user, password, 'MKCOL', '/My files/Same name');
+    await put(user, password, '/My files/Same name/whose.txt', user);
+    const { id } = (await apiCall(p, 'GET', '/search?q=Same name')).body.find((i) => i.name === 'Same name');
+    await apiCall(p, 'PUT', `/items/${id}/shares/${user === 'alex' ? priyaId : alexId}`, { role: 'editor' });
+    both.push(id);
+  }
+  check((await text('alex', laptop, '/Shared with me/priya/Same name/whose.txt')) === 'priya' && (await text('priya', phone, '/Shared with me/alex/Same name/whose.txt')) === 'alex', 'shared items are in one folder per person');
+  await apiCall(page, 'DELETE', `/items/${both[0]}/shares/${priyaId}`);
+  check((await put('priya', phone, '/Shared with me/alex/Same name/whose.txt', 'x')) >= 400 && (await text('alex', laptop, '/My files/Same name/whose.txt')) === 'alex', 'a path stops working when its share ends');
+
+  await put('alex', laptop, '/My files/Report.txt', 'important');
+  await put('alex', laptop, '/My files/Report.txt', '');
+  check((await trashed('Report.txt')).join() === '9', 'content replaced by an empty file goes to the trash');
+  await put('alex', laptop, '/My files/Report.txt', 'new');
+  check((await text('alex', laptop, '/My files/Report.txt')) === 'new' && (await trashed('Report.txt')).length === 1, 'other content is just replaced');
+
+  const accented = 'M\u00fcller.txt';
+  await put('alex', laptop, '/My files/' + accented.normalize('NFD'), 'from a Mac');
+  check((await text('alex', laptop, '/My files/' + accented)) === 'from a Mac' && (await put('alex', laptop, '/My files/' + accented, 'x')) === 204, 'both ways to write an accented letter name the same file');
+
+  await put('alex', laptop, '/My files/\u0130.txt', 'x');
+  const refused = [
+    await copy('COPY', 'alex', laptop, '/My files/\u0130.txt', '/My files/i.txt'),
+    await copy('COPY', 'alex', laptop, '/My files/Same name', '/My files/Same name/inside'),
+    await copy('MOVE', 'alex', laptop, '/My files/Same name', '/My files/Same name/inside'),
+    await copy('MOVE', 'alex', laptop, '/My files/Same name/whose.txt', '/My files/Same name'),
+    await copy('COPY', 'alex', laptop, '/', '/My files/all'),
+  ];
+  check(refused.every((s) => s === 403) && (await text('alex', laptop, '/My files/\u0130.txt')) === 'x' && (await text('alex', laptop, '/My files/Same name/whose.txt')) === 'alex', 'nothing is copied or moved onto or into itself');
+  await dav('priya', phone, 'MKCOL', '/My files/Same name/box');
+  await put('priya', phone, '/My files/Same name/box/keep.txt', 'keep');
+  await dav('alex', laptop, 'MKCOL', '/My files/box');
+  check((await copy('MOVE', 'alex', laptop, '/My files/box', '/Shared with me/priya/Same name/box')) === 403 && (await text('priya', phone, '/My files/Same name/box/keep.txt')) === 'keep', 'a folder does not replace one in another drive');
+
+  await new Promise((resolve) => {
+    const half = https.request(BASE + '/dav/My%20files/Half.bin', {
+      method: 'PUT',
+      rejectUnauthorized: false,
+      headers: { Authorization: 'Basic ' + Buffer.from(`alex:${laptop}`).toString('base64'), 'Content-Length': 5_000_000 },
+    });
+    half.on('error', () => {}).on('close', resolve);
+    half.write(Buffer.alloc(2_000_000), () => setTimeout(() => half.destroy(), 300));
+  });
+  await page.waitForTimeout(1000);
+  const uploading = (await apiCall(page, 'GET', '/admin/overview')).body;
+  check((await dav('alex', laptop, 'GET', '/My files/Half.bin')).status() === 404 && uploading.uploads_in_progress === 0, 'an upload that breaks off leaves nothing');
+
+  await Promise.all(Array.from('abcdef', (c) => put('alex', laptop, '/My files/Report.txt', c.repeat(2_000_000))));
+  const saved = await text('alex', laptop, '/My files/Report.txt');
+  check(saved.length === 2_000_000 && new Set(saved).size === 1, 'saves at the same moment do not mix');
+  const recent = (await apiCall(page, 'GET', '/recent')).body.filter((i) => i.name === 'whose.txt');
+  check(recent.length === 1 && recent[0].owner_id === alexId, 'files a device saves are in Recent, files it only reads are not');
+
+  await page.goto(BASE + '/admin/users');
+  await page.click('tr:has-text("priya") button[aria-label^="Actions"]');
+  await page.getByRole('menuitem', { name: 'Sessions', exact: true }).click();
+  await page.waitForSelector('.dialog b:has-text("Phone")');
+  check(true, 'an admin sees the app passwords of a user');
+  await page.click('.dialog button:has-text("Done")');
+  await page.goto(BASE + '/drive');
+  await page.click('.avatar');
+  await page.getByRole('menuitem', { name: 'App passwords', exact: true }).click();
+  await page.waitForSelector('.dialog b:has-text("Living room TV")');
+  await shot(page, '38-app-passwords');
+  await page.click('[aria-label="Revoke Living room TV"]');
+  await page.waitForSelector('.dialog b:has-text("Living room TV")', { state: 'detached' });
+  check((await dav('alex', tv, 'PROPFIND', '/')).status() === 401 && (await dav('alex', laptop, 'PROPFIND', '/')).status() === 207, 'revoking one app password leaves the others');
+  const phoneBefore = (await dav('priya', phone, 'PROPFIND', '/')).status();
+  const newPw = 'another good password';
+  await apiCall(p2, 'POST', '/auth/password', { current: 'priya long passphrase 42', new: newPw });
+  check(phoneBefore === 207 && (await dav('priya', phone, 'PROPFIND', '/')).status() === 401, 'changing the account password revokes the app passwords');
 
   await page.goto(BASE + '/drive');
   await page.click('.avatar');

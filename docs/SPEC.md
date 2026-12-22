@@ -1,6 +1,6 @@
 # Drivik — self-hosted private drive (design spec)
 
-Status: v0.1 (Core), v0.2 (Sharing), v0.3 (Shrink) and v0.4 (Browse) are implemented. Later sections describe the planned versions in [section 13](#13-versions).
+Status: v0.1 (Core), v0.2 (Sharing), v0.3 (Shrink), v0.4 (Browse) and v0.5 (WebDAV) are implemented. Later sections describe the planned versions in [section 13](#13-versions).
 
 Decisions made while building v0.2:
 
@@ -53,6 +53,34 @@ Decisions made while building v0.4:
 - `view`, `download` and `edit` links have previews, but a link with a download limit has none, because a video or text
   preview sends the content without counting. For the same reason a `view` link can't have a download limit.
 - Search results, Recent and Starred name an item's parent folder only if the user can open that folder.
+
+Decisions made while building v0.5:
+
+- The drive has two fixed folders, **My files** and **Shared with me**. **Shared with me** has one folder per person,
+  named after their username, so a path can't start to lead to another person's file when a share ends. Items that one
+  person shared under the same name get a part of their id added. Admins do not see other drives over WebDAV.
+- When an empty file replaces one with content, on the web or over WebDAV, the old content goes to the trash. Many
+  programs save an empty file first and then the content, and a connection lost in between would destroy the file. This
+  covers the gap until v0.6 keeps old versions.
+- Names are stored in Unicode form NFC, and paths and searches are converted to it, because macOS can send an accented
+  letter as two characters. The update converts existing names; one that is then taken gets a number.
+- Files that a device only reads are audited but not added to **Recent**, which a backup would fill.
+- WebDAV is off after an install or upgrade. `/dav` then answers 404.
+- Changing the account password, an admin reset, **Sign out everywhere** and disabling the account revoke all app
+  passwords of that user.
+- Refused WebDAV sign-ins don't count toward the sign-in limit per address, because a device that keeps sending a
+  revoked password would lock out everyone behind it. App passwords have 120 random bits. At most 20 refusals per
+  address are audited every 15 minutes.
+- Read-only users and read-only app passwords only get the reading methods.
+- Every change uses the web app's functions: DELETE moves to the trash, PUT replaces a file's content, and MOVE of a
+  file over a file keeps the target's id, shares and links. Moves between two drives are refused.
+- Locks are kept in memory for at most 10 minutes unless renewed, and belong to the item, not the path, so two people
+  who reach a shared file by different paths see each other's lock. The web app does not check them.
+- Custom WebDAV properties and changed file dates are refused. PATCH and partial PUT are refused too: a stored file
+  can't be changed in part.
+- Helper files that macOS and Windows write are stored like any other file.
+- Files opened from `/dav` get a `sandbox` Content Security Policy, so a shared HTML file can't run scripts.
+- HTTP/2 receive windows are 4 MiB instead of 1 MiB. Uploads from browsers and WebDAV programs were held back by them.
 
 ---
 

@@ -25,7 +25,7 @@ do, and records everything that happens. Files are encrypted on disk, and the se
 It runs as a single container next to PostgreSQL, works on a plain Docker host or on Unraid, and is built for
 around ten users and terabytes of data on modest hardware.
 
-> **Status: v0.4 (Browse).** WebDAV and version history are on the
+> **Status: v0.5 (WebDAV).** Version history is on the
 > [roadmap](#roadmap). Sign-in is password-only, so keep Drivik on your LAN or behind a VPN, and expose only share
 > links to the internet if you need them. See [Security](#security).
 
@@ -42,6 +42,7 @@ around ten users and terabytes of data on modest hardware.
 - [First start](#first-start)
 - [Managing users](#managing-users)
 - [Shrinking](#shrinking)
+- [Network drive (WebDAV)](#network-drive-webdav)
 - [Configuration](#configuration)
 - [HTTPS and certificates](#https-and-certificates)
 - [Backups and restore](#backups-and-restore)
@@ -94,6 +95,13 @@ around ten users and terabytes of data on modest hardware.
 - The original is kept for 30 days by default, so you can download it or restore it from the details panel.
 - Optional GPU video encoding (Intel or AMD with VA-API, NVIDIA with NVENC).
 
+**Network drive**
+
+- Open your files in Windows Explorer, macOS Finder, a Linux file manager or a phone app over WebDAV, with folders for
+  your own files and for what others shared with you.
+- Every device gets its own app password, which can be read-only and can be revoked alone. Off until an admin turns
+  it on.
+
 **Admin portal**
 
 - Overview: disk space, stored data, users, uploads in progress, and security status.
@@ -108,7 +116,7 @@ around ten users and terabytes of data on modest hardware.
 - Links: the approval queue (with the path, the reason and how many files a link exposes), active links and history.
 - Jobs: files waiting to be shrunk, being shrunk and finished, with cancel and retry.
 - Settings: trash retention, audit retention, idle sign-out time, the longest link expiry, whether links need a
-  password, and shrinking.
+  password, WebDAV, and shrinking.
 
 **Privacy and security**
 
@@ -148,7 +156,7 @@ around ten users and terabytes of data on modest hardware.
 | ![Shrunk file](docs/screenshots/30-shrunk-details.png) **A shrunk file, with its original kept** | ![Jobs](docs/screenshots/31-jobs.png) **Shrink jobs** |
 | ![Picture preview](docs/screenshots/32-preview-picture.png) **Pictures open in the browser** | ![PDF preview](docs/screenshots/33-preview-pdf.png) **PDFs too, page by page** |
 | ![Recent](docs/screenshots/34-recent.png) **Recent files** | ![Activity](docs/screenshots/35-activity.png) **Who did what with a file** |
-| ![View-only link](docs/screenshots/36-view-only-link.png) **A view-only link has no download button** | |
+| ![View-only link](docs/screenshots/36-view-only-link.png) **A view-only link has no download button** | ![App password](docs/screenshots/37-app-password.png) **An app password for each device** |
 
 ## How it works
 
@@ -156,6 +164,7 @@ around ten users and terabytes of data on modest hardware.
  Browser ──HTTPS──▶ Drivik (Rust, axum)
                      │  ├─ web app (Lit, embedded in the binary)
                      │  ├─ REST API  /api/v1
+                     │  ├─ WebDAV    /dav (app passwords)
                      │  ├─ thumbnails and previews (libvips, Ghostscript, FFmpeg)
                      │  ├─ shrink worker (Minifold engines; FFmpeg, libvips, qpdf, Ghostscript, pngquant, gifsicle)
                      │  └─ background jobs: trash, stale uploads, sessions, audit retention, kept originals, orphan sweep
@@ -340,9 +349,9 @@ Open **Admin**, then **Users**.
 - **Add user**: choose a display name, a username (`a-z`, `0-9`, `.`, `-`, `_`), a role and a temporary password.
   Drivik suggests a random one. Give it to the person; they must choose their own password at first sign-in.
 - **Edit**: change the display name or role.
-- **Reset password**: sets a new temporary password and signs the person out everywhere.
-- **Sessions**: see where the person is signed in, and sign them out everywhere.
-- **Disable**: blocks sign-in and ends all sessions. Files are kept. **Enable** reverses it.
+- **Reset password**: sets a new temporary password, signs the person out everywhere and revokes their app passwords.
+- **Sessions**: see where the person is signed in and their app passwords, and end them all.
+- **Disable**: blocks sign-in, ends all sessions and revokes all app passwords. Files are kept. **Enable** reverses it.
 - **Open drive**: browse the person's files as an admin. This is recorded in the audit log as `admin.access`.
 
 | Role | Own drive | Shared with them | Other drives | Share and ask for links | Admin portal |
@@ -483,6 +492,61 @@ work. The default is the CPU, which makes smaller files; a GPU is much faster.
 If the chosen encoder is missing at the next start, the overview shows a warning and video jobs fail until another
 one is picked. Drivik never switches to the CPU on its own.
 
+## Network drive (WebDAV)
+
+WebDAV lets a computer or phone open Drivik like a network drive.
+
+1. An admin turns on **Allow WebDAV** under **Admin → Settings**.
+2. On the web, open the account menu and choose **App passwords**. Name the device, tick **Can only read** if it should
+   not change anything, and create the password. It is shown once. The account password does not work here.
+3. Connect the device to `https://<your server>:8443/dav` with your username and the app password.
+
+| Device | How to connect |
+|---|---|
+| Windows | Explorer, **This PC**, **Map network drive**, then the address. The *WebClient* service must be running. |
+| macOS | Finder, **Go**, **Connect to Server**, then the address. |
+| Linux | GNOME Files or KDE Dolphin, with `davs://<your server>:8443/dav` (Dolphin: `webdavs://`). |
+| Phone or tablet | A file manager app with WebDAV support. |
+| Scripts, backups | [rclone](https://rclone.org/webdav/), type `webdav`, vendor `other`. |
+
+**The device must trust Drivik's certificate.** Windows and macOS refuse a self-signed one until you add it, see
+[HTTPS and certificates](#https-and-certificates).
+
+The drive has two folders. **My files** is your own drive. **Shared with me** has one folder per person, named after
+their username, with what they shared with you and the same viewer or editor rights as on the web. These folders, and the
+shared items directly inside a person's folder, can't be renamed, moved or deleted. If one person shares two items with
+the same name, both get a short code added, such as `Photos (1a2b3c4d)`. Admins don't see other people's drives here.
+
+- Deleted files go to the trash in Drivik. Saving over a file replaces its content, as an upload on the web does. If the
+  new file is empty, the old content goes to the trash, because many programs first save an empty file and then the
+  content. To get it back, rename or delete the empty file, then restore the old one from the trash. A program that saves
+  in two steps leaves a copy in the trash on every save, which takes up space until the trash is emptied.
+- Files can be copied but not moved between your files and someone else's folder.
+- Moving an item out of a shared folder removes the access that came from that folder. WebDAV can't ask first.
+- Changing your account password revokes all app passwords. So does an admin who resets your password, disables your
+  account or signs you out everywhere.
+- A program can lock a file while it is being edited. Others who use WebDAV then can't change it. The web app does not
+  look at these locks, and they end 10 minutes after the program last renewed them, or when Drivik restarts.
+- The first time a device reads a file is written to the audit log, then at most once every 15 minutes. Files a device
+  only reads don't show in **Recent**; files it saves do.
+
+**Known limits of the programs**
+
+- Windows refuses files over 50 MB until you raise `FileSizeLimitInBytes` under
+  `HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\WebClient\Parameters` (at most 4 GB) and restart the
+  *WebClient* service.
+- macOS and Windows write helper files such as `.DS_Store`, `._name` and `Thumbs.db`. Drivik stores them like any other
+  file, so they show on the web and in the trash. To stop macOS from writing `.DS_Store` on network drives, run this on
+  the Mac and sign in again:
+
+  ```bash
+  defaults write com.apple.desktopservices DSDontWriteNetworkStores -bool true
+  ```
+
+- Some programs save by deleting the old file and renaming a new one into its place. Shares, links and stars set on the
+  old file itself then stay with the copy in the trash. Share the folder instead, and it does not matter.
+- Files get the date they were uploaded, not the date they had on the computer.
+
 ## Configuration
 
 All settings are environment variables. The Compose file reads them from `.env`.
@@ -501,7 +565,7 @@ Compose-only variables in `.env`:
 
 | Variable | Default | Description |
 |---|---|---|
-| `DRIVIK_VERSION` | `latest` | Image tag, for example `0.4.0`. |
+| `DRIVIK_VERSION` | `latest` | Image tag, for example `0.5.0`. |
 | `DRIVIK_PORT` | `8443` | Port on the host. |
 | `DRIVIK_UID`, `DRIVIK_GID` | `1000` | User and group Drivik runs as. They must own the files and config folders. |
 | `DRIVIK_FILES_PATH` | `./drivik-data/files` | Host folder for `/data`. |
@@ -595,7 +659,7 @@ docker compose pull && docker compose up -d
 ```
 
 On Unraid, click **Check for Updates** on the Docker tab, then **Apply Update**. Database changes run automatically on
-start. To stay on one version, set `DRIVIK_VERSION` (Compose) or the image tag (Unraid) to a release such as `0.4.0`.
+start. To stay on one version, set `DRIVIK_VERSION` (Compose) or the image tag (Unraid) to a release such as `0.5.0`.
 
 ## Security
 
@@ -681,6 +745,8 @@ src/            Rust server
   previews.rs   thumbnails and previews
   marks.rs      starred and recent
   activity.rs   a file's activity
+  dav.rs        the network drive (WebDAV) and its locks
+  app_passwords.rs  app passwords and WebDAV sign-in
   shrink.rs     shrink jobs
   admin.rs      users, overview, settings, audit log
   crypto.rs     master key, file keys, chunk sealing
@@ -704,11 +770,11 @@ Releases are built only when a version tag is pushed. Nothing runs on ordinary p
 2. Tag and push:
 
    ```bash
-   git tag -a v0.4.0 -m "Drivik v0.4.0"
+   git tag -a v0.5.0 -m "Drivik v0.5.0"
    ```
 
    ```bash
-   git push origin v0.4.0
+   git push origin v0.5.0
    ```
 
 The [Release workflow](.github/workflows/release.yml) then:
@@ -744,6 +810,7 @@ cookie set by `POST /api/v1/auth/login`.
 | `GET /api/v1/setup`, `POST /api/v1/setup` | First-run status and admin creation |
 | `POST /api/v1/auth/login`, `POST /api/v1/auth/logout`, `POST /api/v1/auth/password` | Sign in, sign out, change password |
 | `GET /api/v1/me`, `GET /api/v1/me/sessions`, `DELETE /api/v1/me/sessions/{id}` | Current user and devices |
+| `GET` and `POST /api/v1/me/app-passwords`, `DELETE /api/v1/me/app-passwords/{id}` | App passwords for WebDAV |
 | `GET /api/v1/folders/{id or root}/children` | List a folder (`?owner=` lets admins list another drive's root) |
 | `POST /api/v1/folders` | Create a folder |
 | `GET /api/v1/items/{id}`, `GET /api/v1/items/{id}/content` | Details, download (supports `Range`) |
@@ -763,6 +830,7 @@ cookie set by `POST /api/v1/auth/login`.
 | `GET` and `POST /api/v1/items/{id}/links`, `PATCH` and `DELETE /api/v1/links/{id}` | Request, change and turn off links |
 | `/api/v1/s/{token}/...` | The public link API used by the link page (no account) |
 | `/api/v1/admin/...` | Overview, users, sessions, access, link approvals, shrink jobs, settings, audit log and `audit.csv` (admins only) |
+| `/dav/...` | WebDAV, class 1 and 2 (Basic sign-in with an app password) |
 | `GET /healthz` | Liveness check |
 
 ## Troubleshooting
@@ -779,6 +847,7 @@ cookie set by `POST /api/v1/auth/login`.
 | The setup page does not appear | An admin already exists. Sign in instead. |
 | `Missing programs for shrinking: ...` at start | You are running the binary outside the image. Install the programs listed under [Building from source](#building-from-source). |
 | Video jobs fail with `HW_UNAVAILABLE` | The GPU encoder chosen in the settings was not found at start. Pass the GPU to the container again, or pick another encoder. |
+| A device can't connect to `/dav` | Check that WebDAV is on under **Admin → Settings**, that the device trusts the certificate, and that you use an app password. Changing your account password revokes them all. |
 | A user is locked out | Lockouts end after 15 minutes. An admin can also reset the password. |
 
 ## Roadmap
@@ -788,8 +857,8 @@ cookie set by `POST /api/v1/auth/login`.
 | v0.1 Core | Setup, sign-in, roles, users, folders, resumable uploads, downloads, encryption at rest, trash, search, audit log, TLS, Docker, Unraid. |
 | v0.2 Sharing | Share files and folders with other users (viewer or editor). Public links with expiry, password and download limits, each approved by an admin. |
 | v0.3 Shrink | Shrink photos, videos and PDFs on request, with the original kept for restore, a jobs page and GPU video encoding. |
-| **v0.4 Browse** | Thumbnails, previews, recent and starred files, file activity, keyboard shortcuts and view-only share links. **(this release)** |
-| v0.5 WebDAV | Mount your drive on desktop and phone, with per-device app passwords. |
+| v0.4 Browse | Thumbnails, previews, recent and starred files, file activity, keyboard shortcuts and view-only share links. |
+| **v0.5 WebDAV** | Open your drive as a network drive on desktop and phone, with per-device app passwords. **(this release)** |
 | v0.6 History | File versions and restore. |
 | v1.0 Hardening | Two-factor sign-in, external security review, stable API. |
 

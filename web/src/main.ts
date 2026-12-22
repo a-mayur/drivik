@@ -163,6 +163,15 @@ interface SessionInfo {
   current: boolean;
 }
 
+interface AppPassword {
+  id: string;
+  name: string;
+  read_only: boolean;
+  created_at: string;
+  last_used: string | null;
+  last_ip: string | null;
+}
+
 interface UserRow extends User {
   locked_until: string | null;
   last_active: string | null;
@@ -203,6 +212,7 @@ interface Settings {
   shrink_generic_zstd: boolean;
   shrink_workers: number;
   hw_accel: string;
+  webdav_enabled: boolean;
   /** Hardware encoders found when the server started. */
   hw_detected?: string[];
 }
@@ -498,6 +508,8 @@ function initials(name: string): string {
 
 function device(ua: string | null): string {
   if (!ua) return 'Unknown device';
+  // Programs that open the network drive start with their own name.
+  if (!ua.startsWith('Mozilla/')) return ua.split(/[/ ]/)[0];
   const browser = /Edg\//.test(ua) ? 'Edge' : /Firefox\//.test(ua) ? 'Firefox' : /Chrome\//.test(ua) ? 'Chrome' : /Safari\//.test(ua) ? 'Safari' : 'Browser';
   const os = /Windows/.test(ua) ? 'Windows' : /Android/.test(ua) ? 'Android' : /iPhone|iPad/.test(ua) ? 'iOS' : /Mac OS X/.test(ua) ? 'macOS' : /Linux/.test(ua) ? 'Linux' : 'Unknown OS';
   return `${browser} on ${os}`;
@@ -1025,7 +1037,7 @@ class DrivikApp extends LitElement {
         <input class="input" id="np" name="new" type="password" required minlength="12" autocomplete="new-password" /></div>
       <div class="field"><label for="np2">Confirm new password</label>
         <input class="input" id="np2" name="confirm" type="password" required minlength="12" autocomplete="new-password" /></div>
-      <p class="muted small">At least 12 characters. Other signed-in devices are signed out.</p>
+      <p class="muted small">At least 12 characters. Other signed-in devices are signed out, and app passwords stop working.</p>
       ${this.dialogError ? html`<p class="error-text" role="alert">${this.dialogError}</p>` : nothing}
       <div class=${inDialog ? 'actions' : 'form-actions'}>
         ${inDialog
@@ -1142,9 +1154,10 @@ class DrivikApp extends LitElement {
     return html`<div class="label"><b>${me.display_name}</b><br />${me.username} · ${ROLE_LABEL[me.role]}</div>
       <hr />
       <button role="menuitem" @click=${() => this.openSessions()}>${ic('devices')} Signed-in devices</button>
+      <button role="menuitem" @click=${() => this.appPasswords()}>${ic('storage')} App passwords</button>
       <button role="menuitem" @click=${() => this.openDialog(() => html`<h2>Change password</h2>${this.passwordForm(() => {
         this.closeLayers();
-        this.toast('Password changed. Other devices were signed out.');
+        this.toast('Password changed. Other devices were signed out, and app passwords no longer work.');
       }, true)}`)}>${ic('key')} Change password</button>
       <button role="menuitem" @click=${() => this.toggleTheme()}>${ic('dark')} Toggle dark mode</button>
       <button role="menuitem" @click=${() => this.shortcutsDialog()}>${ic('info')} Keyboard shortcuts</button>
@@ -1885,14 +1898,16 @@ class DrivikApp extends LitElement {
 
   private queue(files: File[], parentId: string | null) {
     const ownerId = this.listing!.owner.id;
-    const taken = new Set(this.listing!.items.map((i) => i.name.toLowerCase()));
-    const clashes = files.filter((f) => taken.has(f.name.toLowerCase()));
+    // The server stores accented letters as one character; a Mac can send them as two.
+    const key = (name: string) => name.normalize('NFC').toLowerCase();
+    const taken = new Set(this.listing!.items.map((i) => key(i.name)));
+    const clashes = files.filter((f) => taken.has(key(f.name)));
     const add = (conflict: Conflict, only?: File[]) => {
       for (const f of only ?? files) this.enqueue(f, parentId, ownerId, conflict);
       this.pump();
     };
     if (!clashes.length) return add('fail');
-    const clashFolder = clashes.some((f) => this.listing!.items.find((i) => i.name.toLowerCase() === f.name.toLowerCase())?.kind === 'folder');
+    const clashFolder = clashes.some((f) => this.listing!.items.find((i) => key(i.name) === key(f.name))?.kind === 'folder');
     this.openDialog(() => html`<h2>${clashes.length === 1 ? `“${clashes[0].name}” already exists` : `${clashes.length} files already exist`}</h2>
       <p class="muted">Choose what to do with files whose names are already in this folder.</p>
       ${clashFolder ? html`<p class="muted small">A file cannot replace a folder. Those files are kept as separate copies.</p>` : nothing}
@@ -2506,20 +2521,87 @@ class DrivikApp extends LitElement {
               await api('DELETE', `/me/sessions/${s.id}`);
               await load();
             })}>Sign out</button>`,
-      () => nothing,
     );
+  }
+
+  private appPasswordRow(p: AppPassword, action: TemplateResult | typeof nothing) {
+    return html`<div class="setting">
+      ${ic('key')}
+      <div class="txt"><b>${p.name} ${p.read_only ? html`<span class="tag">Can only read</span>` : nothing}</b>
+        <span class="muted small">Created ${dateTime(p.created_at)} · ${p.last_used ? `last used: ${ago(p.last_used)}, from ${p.last_ip ?? 'an unknown address'}` : 'never used'}</span></div>
+      ${action}
+    </div>`;
+  }
+
+  private appPasswords() {
+    const state = { enabled: true, passwords: [] as AppPassword[], error: '', loaded: false };
+    const load = async () => {
+      try {
+        Object.assign(state, await api<{ enabled: boolean; passwords: AppPassword[] }>('GET', '/me/app-passwords'));
+      } catch (e) {
+        state.error = this.message(e);
+      }
+      state.loaded = true;
+      this.r();
+    };
+    const create = (e: Event) => {
+      const f = this.form(e);
+      this.act(async () => {
+        const { password } = await api<{ password: string }>('POST', '/me/app-passwords', { name: f.name, read_only: f.read_only === 'on' });
+        this.shownAppPassword(f.name.trim(), password);
+      });
+    };
+    this.openDialog(() => html`<h2>App passwords</h2>
+      <p class="muted">Open your files as a network drive (WebDAV) on a computer or phone. Every device gets a password of its own, so you can cut off a lost one alone.</p>
+      ${state.error ? html`<p class="error-text">${state.error}</p>` : nothing}
+      ${state.enabled ? nothing : html`<div class="notice info">${ic('info')}<div>Network drive access is turned off. An admin can turn it on in Settings.</div></div>`}
+      ${state.passwords.map((p) => this.appPasswordRow(p, html`<button class="btn text" aria-label=${`Revoke ${p.name}`} @click=${() => this.act(async () => {
+        await api('DELETE', `/me/app-passwords/${p.id}`);
+        await load();
+      })}>Revoke</button>`))}
+      <form @submit=${create}>
+        ${state.loaded && state.enabled && !state.error
+          ? html`<div class="field mt"><label for="ap-name">New device</label>
+              <input class="input" id="ap-name" name="name" required maxlength="64" placeholder="For example: Work laptop" /></div>
+            <label class="setting"><div class="txt"><b>Can only read</b>
+              <span class="muted small">The device can open files but not add, change or delete them.</span></div>
+              <input type="checkbox" name="read_only" /></label>`
+          : nothing}
+        ${this.dialogError ? html`<p class="error-text" role="alert">${this.dialogError}</p>` : nothing}
+        <div class="actions">
+          <button type="button" class="btn text" @click=${() => this.closeLayers()}>Close</button>
+          ${state.loaded && state.enabled && !state.error ? html`<button class="btn filled" ?disabled=${this.busy}>Create password</button>` : nothing}
+        </div>
+      </form>`);
+    load();
+  }
+
+  private shownAppPassword(name: string, password: string) {
+    this.openDialog(() => html`<h2>Password for ${name}</h2>
+      <p class="muted">Enter these on the device. The password is shown only once.</p>
+      <dl class="kv">
+        <dt>Address</dt><dd>${location.origin}/dav</dd>
+        <dt>Username</dt><dd>${this.me!.username}</dd>
+      </dl>
+      <div class="secret">${password}</div>
+      <div class="actions">
+        ${this.copyButton(password)}
+        <button class="btn filled" @click=${() => this.appPasswords()}>Done</button>
+      </div>`);
   }
 
   private sessionsDialog(
     url: string,
     heading: TemplateResult,
     rowAction: (s: SessionInfo, load: () => Promise<void>) => TemplateResult | typeof nothing,
-    footer: (list: SessionInfo[], load: () => Promise<void>) => TemplateResult | typeof nothing,
+    passwordsUrl?: string,
+    signOutAll?: (load: () => Promise<void>) => TemplateResult | typeof nothing,
   ) {
-    const state = { list: [] as SessionInfo[], error: '', loaded: false };
+    const state = { list: [] as SessionInfo[], passwords: [] as AppPassword[], error: '', loaded: false };
     const load = async () => {
       try {
         state.list = await api<SessionInfo[]>('GET', url);
+        if (passwordsUrl) state.passwords = await api<AppPassword[]>('GET', passwordsUrl);
       } catch (e) {
         state.error = this.message(e);
       }
@@ -2537,9 +2619,10 @@ class DrivikApp extends LitElement {
           ${rowAction(s, load)}
         </div>`,
       )}
+      ${state.passwords.length ? html`<h3>App passwords</h3>${state.passwords.map((p) => this.appPasswordRow(p, nothing))}` : nothing}
       ${this.dialogError ? html`<p class="error-text" role="alert">${this.dialogError}</p>` : nothing}
       <div class="actions">
-        ${footer(state.list, load)}
+        ${signOutAll && (state.list.length || state.passwords.length) ? signOutAll(load) : nothing}
         <button class="btn filled" @click=${() => this.closeLayers()}>Done</button>
       </div>`);
     load();
@@ -2825,9 +2908,13 @@ class DrivikApp extends LitElement {
       <p class="muted">Give this temporary password to <b>${who}</b>. It is shown only once. They must choose a new one when they sign in.</p>
       <div class="secret">${password}</div>
       <div class="actions">
-        <button class="btn tonal" @click=${() => navigator.clipboard?.writeText(password).then(() => this.toast('Copied.'), () => this.toast('Copy failed. Select the text instead.', true))}>${ic('copy')} Copy</button>
+        ${this.copyButton(password)}
         <button class="btn filled" @click=${() => this.closeLayers()}>Done</button>
       </div>`);
+  }
+
+  private copyButton(text: string) {
+    return html`<button class="btn tonal" @click=${() => navigator.clipboard?.writeText(text).then(() => this.toast('Copied.'), () => this.toast('Copy failed. Select the text instead.', true))}>${ic('copy')} Copy</button>`;
   }
 
   private addUser() {
@@ -2881,7 +2968,7 @@ class DrivikApp extends LitElement {
   }
 
   private resetPassword(u: UserRow) {
-    this.confirm(`Reset password for ${u.display_name}?`, 'A new temporary password is created and all their devices are signed out.', 'Reset password', async () => {
+    this.confirm(`Reset password for ${u.display_name}?`, 'A new temporary password is created, all their devices are signed out and their app passwords stop working.', 'Reset password', async () => {
       const password = randomPassword();
       await api('POST', `/admin/users/${u.id}/password`, { password });
       await this.load();
@@ -2894,8 +2981,9 @@ class DrivikApp extends LitElement {
       `/admin/users/${u.id}/sessions`,
       html`<h2>${u.display_name}'s sessions</h2>`,
       () => nothing,
-      (list, load) =>
-        list.length && u.id !== this.me!.id
+      `/admin/users/${u.id}/app-passwords`,
+      (load) =>
+        u.id !== this.me!.id
           ? html`<button class="btn danger" ?disabled=${this.busy} @click=${() => this.act(async () => {
               await api('POST', `/admin/users/${u.id}/sessions/revoke`);
               this.toast(`${u.display_name} was signed out everywhere.`);
@@ -2946,7 +3034,7 @@ class DrivikApp extends LitElement {
         <div class="field"><label for="a-action">Action</label>
           <select class="input sm" id="a-action" name="action">
             ${[
-              ['', 'All actions'], ['sign_', 'Sign-in and sign-out'], ['account.', 'Lockouts'], ['session.', 'Sessions'],
+              ['', 'All actions'], ['sign_', 'Sign-in and sign-out'], ['account.', 'Lockouts'], ['session.', 'Sessions'], ['app_password.', 'App passwords'],
               ['password.', 'Password changes'], ['user.', 'User management'], ['admin.access', 'Admin access'],
               ['file.', 'Files'], ['folder.', 'Folders'], ['item.', 'Items'], ['trash.', 'Trash'],
               ['share.', 'Sharing'], ['link.', 'Share links'], ['shrink.', 'Shrinking'], ['job.', 'Shrink jobs'],
@@ -3021,6 +3109,7 @@ class DrivikApp extends LitElement {
         shrink_generic_zstd: f.shrink_generic_zstd === 'on',
         shrink_workers: Number(f.shrink_workers),
         hw_accel: f.hw_accel,
+        webdav_enabled: f.webdav_enabled === 'on',
       };
       this.act(async () => {
         this.settings = await api<Settings>('PUT', '/admin/settings', next);
@@ -3041,6 +3130,12 @@ class DrivikApp extends LitElement {
       <div class="card-block">
         <h3>${ic('lock')} Sessions</h3>
         ${row('session_idle_hours', 'Sign out after inactivity', 'Sessions end after this many idle hours, and after 7 days in any case. 1 to 168.', 1, 168, 'hours')}
+      </div>
+      <div class="card-block">
+        <h3>${ic('storage')} Network drive</h3>
+        <label class="setting"><div class="txt"><b>Allow WebDAV</b>
+          <span class="muted small">People can open their files as a network drive at ${location.origin}/dav, with an app password for each device.</span></div>
+          <input type="checkbox" name="webdav_enabled" ?checked=${s.webdav_enabled} /></label>
       </div>
       <div class="card-block">
         <h3>${ic('link')} Share links</h3>

@@ -14,6 +14,10 @@ const ROBOTO_500: &[u8] = include_bytes!("../web/dist/fonts/roboto-500.woff2");
 const CSP: &str = "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; \
      font-src 'self'; style-src 'self'; script-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
+/// Files opened straight from /dav in a browser get an origin of their own and can't run scripts, so a
+/// shared HTML file can't act as the person looking at it.
+const DAV_CSP: &str = "sandbox; default-src 'none'; frame-ancestors 'none'";
+
 fn asset(body: &'static [u8], content_type: &'static str, cache: &'static str) -> Response {
     (
         [
@@ -43,6 +47,11 @@ pub async fn static_file(req: Request) -> Response {
 pub async fn security_headers(req: Request, next: Next) -> Response {
     let path = req.uri().path();
     let is_api = path.starts_with("/api/");
+    let csp = if path == "/dav" || path.starts_with("/dav/") {
+        DAV_CSP
+    } else {
+        CSP
+    };
     let is_link = path.starts_with("/s/") || path.starts_with("/api/v1/s/");
     let mut response = next.run(req).await;
     let h = response.headers_mut();
@@ -52,7 +61,7 @@ pub async fn security_headers(req: Request, next: Next) -> Response {
             HeaderValue::from_static(value),
         );
     };
-    set(h, "content-security-policy", CSP);
+    set(h, "content-security-policy", csp);
     set(h, "x-content-type-options", "nosniff");
     set(h, "x-frame-options", "DENY");
     set(h, "referrer-policy", "no-referrer");

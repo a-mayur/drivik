@@ -24,6 +24,7 @@ const SESSION_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 const ACCOUNT_LOCK_AFTER: i32 = 5;
 const ACCOUNT_LOCK_MINUTES: i64 = 15;
 const IP_WINDOW: Duration = Duration::from_secs(15 * 60);
+const CLEAN_EVERY: Duration = Duration::from_secs(60);
 const IP_MAX_FAILURES: u32 = 20;
 pub const MIN_PASSWORD_LEN: usize = 12;
 
@@ -294,13 +295,38 @@ struct LoginRow {
     locked_until: Option<DateTime<Utc>>,
 }
 
-pub type Attempts = std::sync::Mutex<std::collections::HashMap<String, (u32, Instant)>>;
+/// How often each key was used in the last `IP_WINDOW`.
+pub struct Attempts(std::sync::Mutex<Counts>);
+
+struct Counts {
+    by_key: std::collections::HashMap<String, (u32, Instant)>,
+    cleaned: Instant,
+}
+
+impl Default for Attempts {
+    fn default() -> Self {
+        Self(std::sync::Mutex::new(Counts {
+            by_key: Default::default(),
+            cleaned: Instant::now(),
+        }))
+    }
+}
 
 /// Counts an attempt before the password is checked, so parallel guesses can't slip past the limit.
 pub fn take_attempt(attempts: &Attempts, key: &str, max: u32) -> bool {
-    let mut map = attempts.lock().expect("login lock poisoned");
-    map.retain(|_, (_, since)| since.elapsed() < IP_WINDOW);
-    let entry = map.entry(key.to_string()).or_insert((0, Instant::now()));
+    let now = Instant::now();
+    let mut counts = attempts.0.lock().expect("login lock poisoned");
+    // Going through every key on every call would slow down a sync that reads thousands of files.
+    if now - counts.cleaned >= CLEAN_EVERY {
+        counts
+            .by_key
+            .retain(|_, (_, since)| now - *since < IP_WINDOW);
+        counts.cleaned = now;
+    }
+    let entry = counts.by_key.entry(key.to_string()).or_insert((0, now));
+    if now - entry.1 >= IP_WINDOW {
+        *entry = (0, now);
+    }
     if entry.0 >= max {
         return false;
     }
@@ -309,8 +335,8 @@ pub fn take_attempt(attempts: &Attempts, key: &str, max: u32) -> bool {
 }
 
 pub fn undo_attempt(attempts: &Attempts, key: &str) {
-    let mut map = attempts.lock().expect("login lock poisoned");
-    if let Some(entry) = map.get_mut(key) {
+    let mut counts = attempts.0.lock().expect("login lock poisoned");
+    if let Some(entry) = counts.by_key.get_mut(key) {
         entry.0 = entry.0.saturating_sub(1);
     }
 }
@@ -465,6 +491,26 @@ pub async fn login(
     Ok(response)
 }
 
+/// Signs a user out everywhere: ends their web sessions, except `keep`, and removes the app passwords of
+/// their devices. Returns how many of each there were.
+pub async fn end_access(
+    tx: &mut sqlx::PgConnection,
+    user_id: Uuid,
+    keep: Option<Uuid>,
+) -> Result<(u64, u64), sqlx::Error> {
+    let sessions =
+        sqlx::query("DELETE FROM sessions WHERE user_id = $1 AND id IS DISTINCT FROM $2")
+            .bind(user_id)
+            .bind(keep)
+            .execute(&mut *tx)
+            .await?;
+    let app_passwords = sqlx::query("DELETE FROM app_passwords WHERE user_id = $1")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    Ok((sessions.rows_affected(), app_passwords.rows_affected()))
+}
+
 pub async fn load_user(app: &AppState, id: Uuid) -> AppResult<User> {
     sqlx::query_as("SELECT id, username, display_name, role, disabled, must_change_password FROM users WHERE id = $1")
         .bind(id)
@@ -535,16 +581,14 @@ pub async fn change_password(
     }
     check_password_rules(&body.new)?;
     let new_hash = hash_password(body.new).await?;
+    let mut tx = app.db.begin().await?;
     sqlx::query("UPDATE users SET password_hash = $2, must_change_password = false WHERE id = $1")
         .bind(s.user.id)
         .bind(new_hash)
-        .execute(&app.db)
+        .execute(&mut *tx)
         .await?;
-    sqlx::query("DELETE FROM sessions WHERE user_id = $1 AND id <> $2")
-        .bind(s.user.id)
-        .bind(s.session_id)
-        .execute(&app.db)
-        .await?;
+    end_access(&mut tx, s.user.id, Some(s.session_id)).await?;
+    tx.commit().await?;
     audit::record(
         &app.db,
         Actor::User(&s.user),
@@ -712,5 +756,21 @@ mod tests {
         undo_attempt(&attempts, "10.0.0.9");
         assert!(take_attempt(&attempts, "10.0.0.9", IP_MAX_FAILURES));
         assert!(take_attempt(&attempts, "10.0.0.10", IP_MAX_FAILURES));
+    }
+
+    #[test]
+    fn old_attempts_run_out() {
+        let attempts = Attempts::default();
+        let old = Instant::now().checked_sub(IP_WINDOW).unwrap();
+        let known = |key: &str| attempts.0.lock().unwrap().by_key.contains_key(key);
+        for key in ["back", "gone"] {
+            let mut counts = attempts.0.lock().unwrap();
+            counts.by_key.insert(key.into(), (1, old));
+        }
+        assert!(take_attempt(&attempts, "back", 1) && !take_attempt(&attempts, "back", 1));
+        assert!(known("gone"), "a call does not go through all keys");
+        attempts.0.lock().unwrap().cleaned = old;
+        assert!(take_attempt(&attempts, "new", 1));
+        assert!(known("back") && !known("gone"), "but one a minute does");
     }
 }

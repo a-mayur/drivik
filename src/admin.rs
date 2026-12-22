@@ -13,7 +13,7 @@ use crate::app::{AppState, Settings};
 use crate::audit::{self, Actor, Client, Outcome};
 use crate::auth::{
     Session, SessionInfo, check_display_name, check_password_rules, check_role, check_username,
-    hash_password, list_sessions_for,
+    end_access, hash_password, list_sessions_for,
 };
 use crate::error::{AppError, AppResult};
 use crate::shrink;
@@ -160,10 +160,7 @@ pub async fn update_user(
     .execute(&mut *tx)
     .await?;
     if body.disabled == Some(true) {
-        sqlx::query("DELETE FROM sessions WHERE user_id = $1")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
+        end_access(&mut tx, id, None).await?;
     }
     tx.commit().await?;
     let changes =
@@ -202,10 +199,7 @@ pub async fn reset_password(
         .bind(hash)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("DELETE FROM sessions WHERE user_id = $1")
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
+    end_access(&mut tx, id, None).await?;
     tx.commit().await?;
     audit::record(
         &app.db,
@@ -234,11 +228,9 @@ pub async fn revoke_sessions(
     Path(id): Path<Uuid>,
 ) -> AppResult<StatusCode> {
     let user = user_row(&app, id).await?;
-    let done = sqlx::query("DELETE FROM sessions WHERE user_id = $1 AND id <> $2")
-        .bind(id)
-        .bind(s.session_id)
-        .execute(&app.db)
-        .await?;
+    let mut tx = app.db.begin().await?;
+    let (sessions, app_passwords) = end_access(&mut tx, id, Some(s.session_id)).await?;
+    tx.commit().await?;
     audit::record(
         &app.db,
         Actor::User(&s.user),
@@ -246,7 +238,7 @@ pub async fn revoke_sessions(
         "session.revoke_all",
         &user.username,
         Outcome::Ok,
-        json!({"count": done.rows_affected()}),
+        json!({"count": sessions, "app_passwords": app_passwords}),
     )
     .await;
     Ok(StatusCode::NO_CONTENT)
@@ -356,7 +348,8 @@ pub async fn put_settings(
     }
     sqlx::query("UPDATE settings SET trash_days = $1, audit_days = $2, session_idle_hours = $3, link_max_days = $4, \
          link_password_required = $5, shrink_enabled = $6, shrink_default_level = $7, original_policy = $8, \
-         original_keep_days = $9, strip_metadata = $10, shrink_generic_zstd = $11, shrink_workers = $12, hw_accel = $13 \
+         original_keep_days = $9, strip_metadata = $10, shrink_generic_zstd = $11, shrink_workers = $12, hw_accel = $13, \
+         webdav_enabled = $14 \
          WHERE id = 1")
         .bind(body.trash_days)
         .bind(body.audit_days)
@@ -371,6 +364,7 @@ pub async fn put_settings(
         .bind(body.shrink_generic_zstd)
         .bind(body.shrink_workers)
         .bind(&body.hw_accel)
+        .bind(body.webdav_enabled)
         .execute(&app.db)
         .await?;
     let old = std::mem::replace(

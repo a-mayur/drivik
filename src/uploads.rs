@@ -6,7 +6,7 @@ use axum::http::{HeaderMap, StatusCode};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWriteExt, BufWriter};
 use uuid::Uuid;
 
 use crate::app::AppState;
@@ -14,11 +14,11 @@ use crate::audit::{self, Actor, Client, Outcome};
 use crate::auth::{Session, User};
 use crate::crypto::{CHUNK, FileKey, SEALED_CHUNK, chunk_count, sealed_size};
 use crate::error::{AppError, AppResult};
-use crate::items::{Item, get_item, validate_name, writable_target};
+use crate::items::{Item, get_item, take_content, validate_name, writable_item, writable_target};
 use crate::links::{self, LinkCtx};
 use crate::marks::note_used;
 
-const FREE_SPACE_RESERVE: u64 = 256 * 1024 * 1024;
+pub const FREE_SPACE_RESERVE: u64 = 256 * 1024 * 1024;
 
 #[derive(Clone, sqlx::FromRow)]
 pub struct UploadRow {
@@ -33,6 +33,16 @@ pub struct UploadRow {
     received: i64,
     dek_wrapped: Vec<u8>,
     nonce_prefix: Vec<u8>,
+    item_id: Option<Uuid>,
+}
+
+/// Where an upload goes. `item_id` is the file it replaces, when that was chosen by id and not by name.
+pub struct Target<'a> {
+    pub owner_id: Uuid,
+    pub parent_id: Option<Uuid>,
+    pub name: &'a str,
+    pub on_conflict: &'a str,
+    pub item_id: Option<Uuid>,
 }
 
 /// Who is sending an upload: a signed-in user, or a visitor on a share link.
@@ -89,7 +99,8 @@ async fn name_taken(
     .await?)
 }
 
-pub fn numbered_name(name: &str, n: u32) -> String {
+/// Adds `n` to a name, before the file extension if there is one.
+pub fn numbered_name(name: &str, n: impl std::fmt::Display) -> String {
     match name.rsplit_once('.') {
         Some((stem, ext)) if !stem.is_empty() => format!("{stem} ({n}).{ext}"),
         _ => format!("{name} ({n})"),
@@ -166,43 +177,14 @@ pub async fn begin(
             return Err(AppError::name_conflict());
         }
     }
-    // Space other uploads still need is already promised to them.
-    let promised: i64 =
-        sqlx::query_scalar("SELECT COALESCE(sum(size - received), 0)::bigint FROM uploads")
-            .fetch_one(&app.db)
-            .await?;
-    let needed = sealed_size(size as u64) + promised as u64 + FREE_SPACE_RESERVE;
-    let free = app.storage.free_space()?;
-    if free < needed {
-        return Err(AppError::new(
-            StatusCode::INSUFFICIENT_STORAGE,
-            "DISK_FULL",
-            "Not enough free space on the server for this file.",
-        ));
-    }
-    let id = Uuid::new_v4();
-    let (_, wrapped, prefix) = app.master.new_file_key(id);
-    let (user_id, link_id) = match who {
-        Uploader::User(u) => (Some(u.id), None),
-        Uploader::Link(l) => (None, Some(l.id)),
+    let target = Target {
+        owner_id,
+        parent_id,
+        name: &name,
+        on_conflict,
+        item_id: None,
     };
-    sqlx::query(
-        "INSERT INTO uploads (id, user_id, link_id, owner_id, parent_id, name, size, on_conflict, dek_wrapped, nonce_prefix) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
-    )
-    .bind(id)
-    .bind(user_id)
-    .bind(link_id)
-    .bind(owner_id)
-    .bind(parent_id)
-    .bind(&name)
-    .bind(size)
-    .bind(on_conflict)
-    .bind(&wrapped)
-    .bind(&prefix)
-    .execute(&app.db)
-    .await?;
-    tokio::fs::File::create(app.storage.upload_path(id)).await?;
+    let (id, _) = reserve(app, who, &target, size).await?;
     Ok(UploadState {
         id,
         size,
@@ -211,9 +193,61 @@ pub async fn begin(
     })
 }
 
+/// Checks the free space and creates the upload's row, key and file.
+async fn reserve(
+    app: &AppState,
+    who: Uploader<'_>,
+    target: &Target<'_>,
+    size: i64,
+) -> AppResult<(Uuid, FileKey)> {
+    // Space other uploads still need is already promised to them.
+    let promised: i64 =
+        sqlx::query_scalar("SELECT COALESCE(sum(size - received), 0)::bigint FROM uploads")
+            .fetch_one(&app.db)
+            .await?;
+    let needed = sealed_size(size as u64) + promised as u64 + FREE_SPACE_RESERVE;
+    check_space(app, needed)?;
+    let id = Uuid::new_v4();
+    let (key, wrapped, prefix) = app.master.new_file_key(id);
+    let (user_id, link_id) = match who {
+        Uploader::User(u) => (Some(u.id), None),
+        Uploader::Link(l) => (None, Some(l.id)),
+    };
+    sqlx::query(
+        "INSERT INTO uploads (id, user_id, link_id, owner_id, parent_id, name, size, on_conflict, dek_wrapped, nonce_prefix, item_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+    )
+    .bind(id)
+    .bind(user_id)
+    .bind(link_id)
+    .bind(target.owner_id)
+    .bind(target.parent_id)
+    .bind(target.name)
+    .bind(size)
+    .bind(target.on_conflict)
+    .bind(&wrapped)
+    .bind(&prefix)
+    .bind(target.item_id)
+    .execute(&app.db)
+    .await?;
+    tokio::fs::File::create(app.storage.upload_path(id)).await?;
+    Ok((id, key))
+}
+
+fn check_space(app: &AppState, needed: u64) -> AppResult<()> {
+    if app.storage.free_space()? < needed {
+        return Err(AppError::new(
+            StatusCode::INSUFFICIENT_STORAGE,
+            "DISK_FULL",
+            "Not enough free space on the server for this file.",
+        ));
+    }
+    Ok(())
+}
+
 pub async fn own_upload(app: &AppState, who: Uploader<'_>, id: Uuid) -> AppResult<UploadRow> {
     let row: UploadRow = sqlx::query_as(
-        "SELECT id, user_id, link_id, owner_id, parent_id, name, size, on_conflict, received, dek_wrapped, nonce_prefix \
+        "SELECT id, user_id, link_id, owner_id, parent_id, name, size, on_conflict, received, dek_wrapped, nonce_prefix, item_id \
          FROM uploads WHERE id = $1",
     )
     .bind(id)
@@ -340,7 +374,7 @@ pub async fn receive(
         .await?;
     let mut index = row.received as u64 / CHUNK as u64;
     file.set_len(index * SEALED_CHUNK as u64).await?;
-    let mut file = tokio::io::BufWriter::with_capacity(4 * SEALED_CHUNK, {
+    let mut file = BufWriter::with_capacity(4 * SEALED_CHUNK, {
         use tokio::io::AsyncSeekExt;
         file.seek(std::io::SeekFrom::End(0)).await?;
         file
@@ -425,7 +459,7 @@ pub async fn receive(
 }
 
 async fn write_chunk(
-    file: &mut tokio::io::BufWriter<tokio::fs::File>,
+    file: &mut BufWriter<tokio::fs::File>,
     key: &FileKey,
     index: u64,
     last: bool,
@@ -472,20 +506,15 @@ pub async fn finish_upload(
             format!("Only {} of {} bytes have arrived.", row.received, row.size),
         ));
     }
-    let (owner_id, parent_id) = match who {
-        Uploader::User(u) => writable_target(&app, u, row.parent_id, Some(row.owner_id)).await?,
-        Uploader::Link(l) => links::upload_target(&app, l, row.parent_id).await?,
-    };
-    if owner_id != row.owner_id {
-        return Err(AppError::forbidden());
-    }
-
-    let existing = name_taken(&app, owner_id, parent_id, &row.name).await?;
-    let (name, replace) = match (existing, row.on_conflict.as_str()) {
-        (None, _) => (row.name.clone(), None),
-        (Some((item_id, kind)), "replace") if kind == "file" => (row.name.clone(), Some(item_id)),
-        (Some(_), "rename") => (free_name(&app, owner_id, parent_id, &row.name).await?, None),
-        _ => return Err(AppError::name_conflict()),
+    let (owner_id, parent_id, name, replace) = match (who, row.item_id) {
+        (Uploader::User(u), Some(item_id)) => {
+            let item = writable_item(&app, u, item_id).await?;
+            if item.trashed_at.is_some() {
+                return Err(AppError::not_found());
+            }
+            (item.owner_id, item.parent_id, item.name, Some(item_id))
+        }
+        _ => named_target(&app, who, &row).await?,
     };
 
     app.storage.commit_upload(id).await?;
@@ -529,6 +558,27 @@ pub async fn finish_upload(
     get_item(&app, item_id).await
 }
 
+type Named = (Uuid, Option<Uuid>, String, Option<Uuid>);
+
+/// The owner, folder and name an upload ends up with, and the file it replaces if that name is taken.
+async fn named_target(app: &AppState, who: Uploader<'_>, row: &UploadRow) -> AppResult<Named> {
+    let (owner_id, parent_id) = match who {
+        Uploader::User(u) => writable_target(app, u, row.parent_id, Some(row.owner_id)).await?,
+        Uploader::Link(l) => links::upload_target(app, l, row.parent_id).await?,
+    };
+    if owner_id != row.owner_id {
+        return Err(AppError::forbidden());
+    }
+    let existing = name_taken(app, owner_id, parent_id, &row.name).await?;
+    let (name, replace) = match (existing, row.on_conflict.as_str()) {
+        (None, _) => (row.name.clone(), None),
+        (Some((item_id, kind)), "replace") if kind == "file" => (row.name.clone(), Some(item_id)),
+        (Some(_), "rename") => (free_name(app, owner_id, parent_id, &row.name).await?, None),
+        _ => return Err(AppError::name_conflict()),
+    };
+    Ok((owner_id, parent_id, name, replace))
+}
+
 async fn finish(
     app: &AppState,
     created_by: Option<Uuid>,
@@ -539,8 +589,8 @@ async fn finish(
     replace: Option<Uuid>,
 ) -> AppResult<(Uuid, Vec<Uuid>)> {
     let mut tx = app.db.begin().await?;
-    let item_id = match replace {
-        Some(item_id) => item_id,
+    let (item_id, old_versions) = match replace {
+        Some(item_id) => (item_id, take_content(&mut tx, item_id, row.size).await?),
         None => {
             let item_id = Uuid::new_v4();
             sqlx::query("INSERT INTO items (id, owner_id, parent_id, kind, name) VALUES ($1, $2, $3, 'file', $4)")
@@ -550,14 +600,9 @@ async fn finish(
                 .bind(name)
                 .execute(&mut *tx)
                 .await?;
-            item_id
+            (item_id, Vec::new())
         }
     };
-    let old_versions: Vec<Uuid> =
-        sqlx::query_scalar("DELETE FROM versions WHERE item_id = $1 RETURNING id")
-            .bind(item_id)
-            .fetch_all(&mut *tx)
-            .await?;
     sqlx::query("INSERT INTO versions (id, item_id, size, dek_wrapped, nonce_prefix, created_by) VALUES ($1, $2, $3, $4, $5, $6)")
         .bind(row.id)
         .bind(item_id)
@@ -601,6 +646,129 @@ pub async fn discard(app: &AppState, who: Uploader<'_>, id: Uuid) -> AppResult<(
         .await?;
     app.storage.remove_upload(id).await;
     Ok(())
+}
+
+/// How many chunks arrive between two updates of an incoming file's row.
+const PROGRESS_CHUNKS: u64 = 64;
+
+/// A file sent in one go, encrypted as it arrives. Dropped before `finish`, it leaves nothing behind.
+pub struct Incoming {
+    app: AppState,
+    user: User,
+    id: Uuid,
+    key: FileKey,
+    file: BufWriter<tokio::fs::File>,
+    buffer: Vec<u8>,
+    index: u64,
+    received: u64,
+    expected: Option<u64>,
+    finished: bool,
+}
+
+impl Incoming {
+    /// `size` is None when the sender does not say how much is coming. The caller has checked that `user`
+    /// may write to `target` and that its name is valid.
+    pub async fn begin(
+        app: &AppState,
+        user: &User,
+        target: &Target<'_>,
+        size: Option<u64>,
+    ) -> AppResult<Self> {
+        let known = i64::try_from(size.unwrap_or(0))
+            .map_err(|_| AppError::bad_request("INVALID_REQUEST", "The file is too large."))?;
+        let (id, key) = reserve(app, Uploader::User(user), target, known).await?;
+        let file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .open(app.storage.upload_path(id))
+            .await?;
+        Ok(Self {
+            app: app.clone(),
+            user: user.clone(),
+            id,
+            key,
+            file: BufWriter::with_capacity(4 * SEALED_CHUNK, file),
+            buffer: Vec::with_capacity(CHUNK),
+            index: 0,
+            received: 0,
+            expected: size,
+            finished: false,
+        })
+    }
+
+    pub async fn write(&mut self, mut data: &[u8]) -> AppResult<()> {
+        self.received += data.len() as u64;
+        if self.expected.is_some_and(|n| self.received > n) {
+            return Err(AppError::bad_request(
+                "TOO_MUCH_DATA",
+                "More data was sent than the upload's size.",
+            ));
+        }
+        while !data.is_empty() {
+            // The last chunk is sealed differently, so a full one waits until more data follows.
+            if self.buffer.len() == CHUNK {
+                self.seal(false).await?;
+                if self.index.is_multiple_of(PROGRESS_CHUNKS) {
+                    self.save_progress().await?;
+                }
+            }
+            let take = (CHUNK - self.buffer.len()).min(data.len());
+            self.buffer.extend_from_slice(&data[..take]);
+            data = &data[take..];
+        }
+        Ok(())
+    }
+
+    async fn seal(&mut self, last: bool) -> AppResult<()> {
+        write_chunk(&mut self.file, &self.key, self.index, last, &self.buffer).await?;
+        self.index += 1;
+        self.buffer.clear();
+        Ok(())
+    }
+
+    /// Keeps the row fresh for the cleanup job and for the free-space check of other uploads.
+    async fn save_progress(&self) -> AppResult<()> {
+        if self.expected.is_none() {
+            check_space(&self.app, FREE_SPACE_RESERVE)?;
+        }
+        sqlx::query(
+            "UPDATE uploads SET received = $2, size = GREATEST(size, $2), updated_at = now() WHERE id = $1",
+        )
+        .bind(self.id)
+        .bind(self.received as i64)
+        .execute(&self.app.db)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn finish(&mut self, client: &Client) -> AppResult<Item> {
+        if self.expected.is_some_and(|n| self.received != n) {
+            return Err(AppError::bad_request(
+                "UPLOAD_INTERRUPTED",
+                "The file did not arrive completely.",
+            ));
+        }
+        self.seal(true).await?;
+        self.file.flush().await?;
+        self.file.get_mut().sync_data().await?;
+        self.save_progress().await?;
+        let item = finish_upload(&self.app, Uploader::User(&self.user), client, self.id).await?;
+        self.finished = true;
+        Ok(item)
+    }
+}
+
+impl Drop for Incoming {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let (app, user, id) = (self.app.clone(), self.user.clone(), self.id);
+        tokio::spawn(async move {
+            if let Err(e) = discard(&app, Uploader::User(&user), id).await {
+                tracing::error!("cannot remove the unfinished upload {id}: {}", e.message);
+            }
+        });
+    }
 }
 
 #[cfg(test)]

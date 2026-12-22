@@ -15,6 +15,7 @@ use futures_util::TryStreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
 use crate::access::{Access, Role, access};
@@ -60,8 +61,14 @@ pub struct Owner {
     display_name: String,
 }
 
+/// Writes accented letters as one character. macOS can send them as a letter and a separate accent,
+/// which looks the same but would be another name.
+pub fn composed(text: &str) -> String {
+    text.nfc().collect()
+}
+
 pub fn validate_name(name: &str) -> AppResult<String> {
-    let name = name.trim();
+    let name = composed(name.trim());
     let bad = name.is_empty()
         || name.len() > 255
         || name == "."
@@ -75,7 +82,7 @@ pub fn validate_name(name: &str) -> AppResult<String> {
             "Names can't be empty, longer than 255 bytes, \".\" or \"..\", or contain / or \\.",
         ));
     }
-    Ok(name.to_string())
+    Ok(name)
 }
 
 pub fn can_read(user: &User, owner_id: Uuid) -> bool {
@@ -318,9 +325,20 @@ pub async fn create_folder(
     Extension(s): Extension<Session>,
     Json(body): Json<NewFolder>,
 ) -> AppResult<(StatusCode, Json<Item>)> {
-    let name = validate_name(&body.name)?;
-    let (owner_id, parent_id) =
-        writable_target(&app, &s.user, body.parent_id, body.owner_id).await?;
+    let target = writable_target(&app, &s.user, body.parent_id, body.owner_id).await?;
+    let id = add_folder(&app, &s.user, &client, target, &body.name).await?;
+    Ok((StatusCode::CREATED, Json(get_item(&app, id).await?)))
+}
+
+/// Creates a folder in a place `writable_target` returned.
+pub async fn add_folder(
+    app: &AppState,
+    user: &User,
+    client: &Client,
+    (owner_id, parent_id): (Uuid, Option<Uuid>),
+    name: &str,
+) -> AppResult<Uuid> {
+    let name = validate_name(name)?;
     let id = Uuid::new_v4();
     sqlx::query(
         "INSERT INTO items (id, owner_id, parent_id, kind, name) VALUES ($1, $2, $3, 'folder', $4)",
@@ -333,15 +351,15 @@ pub async fn create_folder(
     .await?;
     audit::record(
         &app.db,
-        Actor::User(&s.user),
-        &client,
+        Actor::User(user),
+        client,
         "folder.create",
         &name,
         Outcome::Ok,
         json!({"id": id}),
     )
     .await;
-    Ok((StatusCode::CREATED, Json(get_item(&app, id).await?)))
+    Ok(id)
 }
 
 #[derive(Deserialize)]
@@ -356,14 +374,25 @@ pub async fn rename(
     Path(id): Path<Uuid>,
     Json(body): Json<Rename>,
 ) -> AppResult<Json<Item>> {
-    let item = writable_item(&app, &s.user, id).await?;
+    set_name(&app, &s.user, &client, id, &body.name).await?;
+    Ok(Json(get_item(&app, id).await?))
+}
+
+pub async fn set_name(
+    app: &AppState,
+    user: &User,
+    client: &Client,
+    id: Uuid,
+    name: &str,
+) -> AppResult<()> {
+    let item = writable_item(app, user, id).await?;
     if item.trashed_at.is_some() {
         return Err(AppError::bad_request(
             "IN_TRASH",
             "Restore the item before renaming it.",
         ));
     }
-    let name = validate_name(&body.name)?;
+    let name = validate_name(name)?;
     sqlx::query("UPDATE items SET name = $2, updated_at = now() WHERE id = $1")
         .bind(id)
         .bind(&name)
@@ -371,15 +400,15 @@ pub async fn rename(
         .await?;
     audit::record(
         &app.db,
-        Actor::User(&s.user),
-        &client,
+        Actor::User(user),
+        client,
         "item.rename",
         &name,
         Outcome::Ok,
         json!({"id": id, "from": item.name}),
     )
     .await;
-    Ok(Json(get_item(&app, id).await?))
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -416,23 +445,47 @@ pub async fn move_item(
     Path(id): Path<Uuid>,
     Json(body): Json<Move>,
 ) -> AppResult<Json<Item>> {
-    let item = writable_item(&app, &s.user, id).await?;
+    relocate(
+        &app,
+        &s.user,
+        &client,
+        id,
+        body.parent_id,
+        None,
+        body.confirm,
+    )
+    .await?;
+    Ok(Json(get_item(&app, id).await?))
+}
+
+/// Moves an item to another folder of the same drive, under a new name if one is given. Unless `confirm`
+/// is set, it refuses when people would lose access by it.
+pub async fn relocate(
+    app: &AppState,
+    user: &User,
+    client: &Client,
+    id: Uuid,
+    parent_id: Option<Uuid>,
+    new_name: Option<&str>,
+    confirm: bool,
+) -> AppResult<()> {
+    let item = writable_item(app, user, id).await?;
     if item.trashed_at.is_some() {
         return Err(AppError::bad_request(
             "IN_TRASH",
             "Restore the item before moving it.",
         ));
     }
-    let (owner_id, parent_id) =
-        writable_target(&app, &s.user, body.parent_id, Some(item.owner_id)).await?;
+    let name = match new_name {
+        Some(n) => validate_name(n)?,
+        None => item.name.clone(),
+    };
+    let (owner_id, parent_id) = writable_target(app, user, parent_id, Some(item.owner_id)).await?;
     if owner_id != item.owner_id {
-        return Err(AppError::bad_request(
-            "OTHER_DRIVE",
-            "Items can only be moved within the same drive.",
-        ));
+        return Err(other_drive());
     }
-    if !body.confirm {
-        let losing = people_losing_access(&app, item.parent_id, parent_id).await?;
+    if !confirm {
+        let losing = people_losing_access(app, item.parent_id, parent_id).await?;
         if losing > 0 {
             return Err(AppError::conflict(
                 "SHARING_CHANGES",
@@ -465,23 +518,134 @@ pub async fn move_item(
             ));
         }
     }
-    sqlx::query("UPDATE items SET parent_id = $2, updated_at = now() WHERE id = $1")
+    sqlx::query("UPDATE items SET parent_id = $2, name = $3, updated_at = now() WHERE id = $1")
         .bind(id)
         .bind(parent_id)
+        .bind(&name)
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
     audit::record(
         &app.db,
-        Actor::User(&s.user),
-        &client,
+        Actor::User(user),
+        client,
         "item.move",
-        &item.name,
+        &name,
         Outcome::Ok,
-        json!({"id": id, "to": parent_id}),
+        json!({"id": id, "to": parent_id, "from": new_name.map(|_| item.name)}),
     )
     .await;
-    Ok(Json(get_item(&app, id).await?))
+    Ok(())
+}
+
+fn other_drive() -> AppError {
+    AppError::bad_request(
+        "OTHER_DRIVE",
+        "Items can only be moved within the same drive.",
+    )
+}
+
+/// Takes the content away from file `id`, which stays locked until `tx` ends, so that `new_size` bytes can
+/// take its place. Returns the versions whose blobs can go after the commit.
+///
+/// Many programs save in two steps: an empty file, then the content. If the second step never comes, the
+/// old content would be lost, so what an empty file replaces goes to the trash.
+pub async fn take_content(
+    tx: &mut sqlx::PgConnection,
+    id: Uuid,
+    new_size: i64,
+) -> AppResult<Vec<Uuid>> {
+    let size: i64 = sqlx::query_scalar(
+        "SELECT size FROM items WHERE id = $1 AND trashed_at IS NULL FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(AppError::not_found)?;
+    if new_size > 0 || size == 0 {
+        return Ok(
+            sqlx::query_scalar("DELETE FROM versions WHERE item_id = $1 RETURNING id")
+                .bind(id)
+                .fetch_all(tx)
+                .await?,
+        );
+    }
+    let trashed = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO items (id, owner_id, parent_id, kind, name, size, current_version_id, created_at, updated_at, \
+         trashed_at, trash_root) SELECT $2, owner_id, parent_id, kind, name, size, current_version_id, created_at, \
+         updated_at, now(), $2 FROM items WHERE id = $1",
+    )
+    .bind(id)
+    .bind(trashed)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("UPDATE versions SET item_id = $2 WHERE item_id = $1")
+        .bind(id)
+        .bind(trashed)
+        .execute(tx)
+        .await?;
+    Ok(Vec::new())
+}
+
+/// Makes the content of file `from` the new content of file `onto`, and removes `from`. The target keeps
+/// its shares, links and stars, which a delete and a rename would lose.
+pub async fn replace_with(
+    app: &AppState,
+    user: &User,
+    client: &Client,
+    from: Uuid,
+    onto: Uuid,
+) -> AppResult<()> {
+    let source = writable_item(app, user, from).await?;
+    let target = writable_item(app, user, onto).await?;
+    if source.owner_id != target.owner_id {
+        return Err(other_drive());
+    }
+    let mut tx = app.db.begin().await?;
+    let live: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM items WHERE id IN ($1, $2) AND kind = 'file' AND trashed_at IS NULL ORDER BY id FOR UPDATE",
+    )
+    .bind(from)
+    .bind(onto)
+    .fetch_all(&mut *tx)
+    .await?;
+    if live.len() != 2 {
+        return Err(AppError::not_found());
+    }
+    let old_versions = take_content(&mut tx, onto, source.size).await?;
+    sqlx::query("UPDATE versions SET item_id = $2 WHERE item_id = $1")
+        .bind(from)
+        .bind(onto)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "UPDATE items t SET current_version_id = s.current_version_id, size = s.size, updated_at = now() \
+         FROM items s WHERE s.id = $1 AND t.id = $2",
+    )
+    .bind(from)
+    .bind(onto)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM items WHERE id = $1")
+        .bind(from)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    for old in old_versions {
+        app.storage.remove_blob(old).await;
+    }
+    audit::record(
+        &app.db,
+        Actor::User(user),
+        client,
+        "file.replace",
+        &target.name,
+        Outcome::Ok,
+        json!({"id": onto, "size": source.size, "from": source.name}),
+    )
+    .await;
+    note_used(app, user.id, onto).await
 }
 
 pub async fn trash(
@@ -490,25 +654,35 @@ pub async fn trash(
     Extension(s): Extension<Session>,
     Path(id): Path<Uuid>,
 ) -> AppResult<StatusCode> {
-    let item = writable_item(&app, &s.user, id).await?;
+    move_to_trash(&app, &s.user, &client, id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn move_to_trash(
+    app: &AppState,
+    user: &User,
+    client: &Client,
+    id: Uuid,
+) -> AppResult<()> {
+    let item = writable_item(app, user, id).await?;
     if item.trashed_at.is_some() {
         return Err(AppError::bad_request(
             "IN_TRASH",
             "The item is already in the trash.",
         ));
     }
-    trash_tree(&app, id).await?;
+    trash_tree(app, id).await?;
     audit::record(
         &app.db,
-        Actor::User(&s.user),
-        &client,
+        Actor::User(user),
+        client,
         "item.trash",
         &item.name,
         Outcome::Ok,
         json!({"id": id}),
     )
     .await;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(())
 }
 
 pub async fn restore(
@@ -723,7 +897,7 @@ pub async fn search(
     Extension(s): Extension<Session>,
     Query(q): Query<SearchQuery>,
 ) -> AppResult<Json<Vec<SearchHit>>> {
-    let term = q.q.trim();
+    let term = composed(q.q.trim());
     if term.is_empty() {
         return Ok(Json(Vec::new()));
     }
@@ -731,7 +905,7 @@ pub async fn search(
         "{HIT_SELECT} AND lower(i.name) LIKE $2 ESCAPE '\\' ORDER BY i.kind DESC, lower(i.name) LIMIT 200"
     ))
     .bind(s.user.id)
-    .bind(like_pattern(term))
+    .bind(like_pattern(&term))
     .fetch_all(&app.db)
     .await?;
     Ok(Json(hits))
@@ -820,16 +994,7 @@ pub async fn download(
     };
     if range.is_none_or(|(start, _)| start == 0) {
         note_used(&app, s.user.id, id).await?;
-        audit::record(
-            &app.db,
-            Actor::User(&s.user),
-            &client,
-            "file.download",
-            &item.name,
-            Outcome::Ok,
-            json!({"id": id, "size": file.size}),
-        )
-        .await;
+        note_download(&app, &s.user, &client, id, &item.name, file.size).await;
         note_admin_access(
             &app,
             &s.user,
@@ -850,6 +1015,26 @@ pub async fn download(
         range,
         Body::from_stream(stream),
     ))
+}
+
+pub async fn note_download(
+    app: &AppState,
+    user: &User,
+    client: &Client,
+    id: Uuid,
+    name: &str,
+    size: u64,
+) {
+    audit::record(
+        &app.db,
+        Actor::User(user),
+        client,
+        "file.download",
+        name,
+        Outcome::Ok,
+        json!({"id": id, "size": size}),
+    )
+    .await;
 }
 
 pub struct OpenFile {
@@ -975,6 +1160,7 @@ mod tests {
     #[test]
     fn names() {
         assert_eq!(validate_name("  a.txt ").unwrap(), "a.txt");
+        assert_eq!(validate_name("u\u{308}.txt").unwrap(), "\u{fc}.txt");
         for bad in ["", " ", ".", "..", "a/b", "a\\b", "a\u{0}b"] {
             assert!(validate_name(bad).is_err(), "{bad:?}");
         }

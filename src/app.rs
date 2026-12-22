@@ -1,11 +1,11 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::auth::Attempts;
 use crate::crypto::MasterKey;
 use crate::storage::Storage;
 
@@ -24,11 +24,12 @@ pub struct Settings {
     pub shrink_generic_zstd: bool,
     pub shrink_workers: i32,
     pub hw_accel: String,
+    pub webdav_enabled: bool,
 }
 
 pub const SETTINGS_SELECT: &str = "SELECT trash_days, audit_days, session_idle_hours, link_max_days, link_password_required, \
      shrink_enabled, shrink_default_level, original_policy, original_keep_days, strip_metadata, shrink_generic_zstd, \
-     shrink_workers, hw_accel FROM settings WHERE id = 1";
+     shrink_workers, hw_accel, webdav_enabled FROM settings WHERE id = 1";
 
 impl Settings {
     pub fn validate(&self) -> Result<(), String> {
@@ -66,12 +67,14 @@ pub struct App {
     pub setup_code: Mutex<Option<String>>,
     pub tls_self_signed: bool,
     pub dummy_hash: String,
-    pub login_attempts: Mutex<HashMap<String, (u32, Instant)>>,
+    pub login_attempts: Attempts,
     pub busy_uploads: Mutex<HashSet<Uuid>>,
-    pub link_attempts: Mutex<HashMap<String, (u32, Instant)>>,
+    pub link_attempts: Attempts,
     pub shrink: crate::shrink::Shrinker,
     pub renderers: Arc<tokio::sync::Semaphore>,
-    pub previews_seen: Mutex<HashMap<String, (u32, Instant)>>,
+    pub previews_seen: Attempts,
+    pub dav_refusals: Attempts,
+    pub dav_locks: crate::dav::Locks,
 }
 
 pub type AppState = Arc<App>;
