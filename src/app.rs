@@ -25,11 +25,13 @@ pub struct Settings {
     pub shrink_workers: i32,
     pub hw_accel: String,
     pub webdav_enabled: bool,
+    pub version_keep_days: i32,
+    pub version_keep_count: i32,
 }
 
 pub const SETTINGS_SELECT: &str = "SELECT trash_days, audit_days, session_idle_hours, link_max_days, link_password_required, \
      shrink_enabled, shrink_default_level, original_policy, original_keep_days, strip_metadata, shrink_generic_zstd, \
-     shrink_workers, hw_accel, webdav_enabled FROM settings WHERE id = 1";
+     shrink_workers, hw_accel, webdav_enabled, version_keep_days, version_keep_count FROM settings WHERE id = 1";
 
 impl Settings {
     pub fn validate(&self) -> Result<(), String> {
@@ -45,6 +47,8 @@ impl Settings {
         check("session_idle_hours", self.session_idle_hours, 1, 168)?;
         check("link_max_days", self.link_max_days, 1, 365)?;
         check("original_keep_days", self.original_keep_days, 1, 365)?;
+        check("version_keep_days", self.version_keep_days, 0, 365)?;
+        check("version_keep_count", self.version_keep_count, 1, 100)?;
         check("shrink_workers", self.shrink_workers, 1, 6)?;
         if !crate::shrink::LEVELS.contains(&self.shrink_default_level.as_str()) {
             return Err("shrink_default_level must be low, medium, high or extra.".into());

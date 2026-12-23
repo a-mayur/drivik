@@ -6,10 +6,8 @@ use std::time::Duration;
 
 use axum::Extension;
 use axum::Json;
-use axum::body::Body;
 use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::StatusCode;
-use axum::response::Response;
 use chrono::{DateTime, Utc};
 use minifold::engines::{self, Control, Hw, HwAccel, Options, Outcome, Rename};
 use minifold::level::Level;
@@ -22,9 +20,7 @@ use crate::app::AppState;
 use crate::audit::{self, Actor, Client, Outcome as AuditOutcome};
 use crate::auth::Session;
 use crate::error::{AppError, AppResult, is_unique_violation};
-use crate::items::{
-    Item, file_response, get_item, note_admin_access, open_version, readable_item, writable_item,
-};
+use crate::items::{open_version, readable_item, writable_item};
 use crate::storage::seal_file;
 use crate::uploads::free_name;
 
@@ -412,6 +408,12 @@ async fn commit(
                 internal(e)
             }
         })?;
+    sqlx::query("UPDATE versions SET name = $2 WHERE id = $1")
+        .bind(source)
+        .bind(&name)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal)?;
     match settings.original_policy.as_str() {
         "replace" => {
             sqlx::query("DELETE FROM versions WHERE id = $1")
@@ -611,123 +613,6 @@ pub async fn state(
     .fetch_optional(&app.db)
     .await?;
     Ok(Json(ShrinkState { job, shrunk }))
-}
-
-/// The shrunk version of `id` and the original it was made from.
-async fn versions(app: &AppState, id: Uuid) -> AppResult<(Uuid, Uuid, String)> {
-    let row: Option<(Uuid, Option<Uuid>, Option<String>)> = sqlx::query_as(
-        "SELECT v.id, v.shrunk_from, v.original_name FROM items i JOIN versions v ON v.id = i.current_version_id WHERE i.id = $1",
-    )
-    .bind(id)
-    .fetch_optional(&app.db)
-    .await?;
-    match row {
-        Some((shrunk, Some(original), Some(name))) => Ok((shrunk, original, name)),
-        _ => Err(AppError::new(
-            StatusCode::NOT_FOUND,
-            "NO_ORIGINAL",
-            "This file has no original kept.",
-        )),
-    }
-}
-
-pub async fn download_original(
-    State(app): State<AppState>,
-    client: Client,
-    Extension(s): Extension<Session>,
-    UrlPath(id): UrlPath<Uuid>,
-) -> AppResult<Response> {
-    let (item, found) = readable_item(&app, &s.user, id).await?;
-    if item.trashed_at.is_some() {
-        return Err(AppError::not_found());
-    }
-    let (_, original, name) = versions(&app, id).await?;
-    let file = open_version(&app, original).await?;
-    audit::record(
-        &app.db,
-        Actor::User(&s.user),
-        &client,
-        "file.download",
-        &name,
-        AuditOutcome::Ok,
-        json!({"id": id, "size": file.size, "original": true}),
-    )
-    .await;
-    note_admin_access(
-        &app,
-        &s.user,
-        &client,
-        found,
-        item.owner_id,
-        "download",
-        &name,
-        Some(id),
-    )
-    .await;
-    let body = Body::from_stream(file.stream(&app, 0, file.size.saturating_sub(1)));
-    Ok(file_response(&name, file.size, None, body))
-}
-
-/// Makes the original current again and deletes the shrunk copy.
-pub async fn restore_original(
-    State(app): State<AppState>,
-    client: Client,
-    Extension(s): Extension<Session>,
-    UrlPath(id): UrlPath<Uuid>,
-) -> AppResult<Json<Item>> {
-    let item = writable_item(&app, &s.user, id).await?;
-    if item.trashed_at.is_some() {
-        return Err(AppError::bad_request(
-            "IN_TRASH",
-            "Restore the file from the trash first.",
-        ));
-    }
-    let mut tx = app.db.begin().await?;
-    sqlx::query("SELECT 1 FROM items WHERE id = $1 FOR UPDATE")
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
-    let (shrunk, original, mut name) = versions(&app, id).await?;
-    if !name.eq_ignore_ascii_case(&item.name) {
-        name = free_name(&app, item.owner_id, item.parent_id, &name).await?;
-    }
-    let restored = sqlx::query(
-        "UPDATE items SET current_version_id = $2, size = (SELECT size FROM versions WHERE id = $2), name = $3, \
-         updated_at = now() WHERE id = $1 AND current_version_id = $4",
-    )
-    .bind(id)
-    .bind(original)
-    .bind(&name)
-    .bind(shrunk)
-    .execute(&mut *tx)
-    .await?;
-    if restored.rows_affected() == 0 {
-        return Err(AppError::conflict(
-            "FILE_CHANGED",
-            "The file changed. Reload and try again.",
-        ));
-    }
-    sqlx::query("DELETE FROM versions WHERE id = $1")
-        .bind(shrunk)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("UPDATE versions SET keep_until = NULL WHERE id = $1")
-        .bind(original)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    app.storage.remove_blob(shrunk).await;
-    audit::record(
-        &app.db,
-        Actor::User(&s.user),
-        &client,
-        "file.restore_original",
-        &name,
-        AuditOutcome::Ok,
-        json!({"id": id, "from": item.name}),
-    )
-    .await;
-    Ok(Json(get_item(&app, id).await?))
 }
 
 // Admin

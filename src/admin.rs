@@ -247,6 +247,7 @@ pub async fn revoke_sessions(
 #[derive(Serialize)]
 pub struct Overview {
     used_bytes: i64,
+    old_version_bytes: i64,
     free_bytes: u64,
     total_bytes: u64,
     files: i64,
@@ -267,6 +268,11 @@ pub struct Overview {
 pub async fn overview(State(app): State<AppState>) -> AppResult<Json<Overview>> {
     let (used_bytes, files, folders): (i64, i64, i64) = sqlx::query_as(
         "SELECT COALESCE(sum(size) FILTER (WHERE kind = 'file'), 0)::bigint, count(*) FILTER (WHERE kind = 'file'), count(*) FILTER (WHERE kind = 'folder') FROM items",
+    )
+    .fetch_one(&app.db)
+    .await?;
+    let old_version_bytes: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(sum(v.size), 0)::bigint FROM versions v JOIN items i ON i.id = v.item_id WHERE i.current_version_id <> v.id",
     )
     .fetch_one(&app.db)
     .await?;
@@ -291,6 +297,7 @@ pub async fn overview(State(app): State<AppState>) -> AppResult<Json<Overview>> 
     .await?;
     Ok(Json(Overview {
         used_bytes,
+        old_version_bytes,
         free_bytes: app.storage.free_space()?,
         total_bytes: app.storage.total_space()?,
         files,
@@ -349,7 +356,7 @@ pub async fn put_settings(
     sqlx::query("UPDATE settings SET trash_days = $1, audit_days = $2, session_idle_hours = $3, link_max_days = $4, \
          link_password_required = $5, shrink_enabled = $6, shrink_default_level = $7, original_policy = $8, \
          original_keep_days = $9, strip_metadata = $10, shrink_generic_zstd = $11, shrink_workers = $12, hw_accel = $13, \
-         webdav_enabled = $14 \
+         webdav_enabled = $14, version_keep_days = $15, version_keep_count = $16 \
          WHERE id = 1")
         .bind(body.trash_days)
         .bind(body.audit_days)
@@ -365,6 +372,8 @@ pub async fn put_settings(
         .bind(body.shrink_workers)
         .bind(&body.hw_accel)
         .bind(body.webdav_enabled)
+        .bind(body.version_keep_days)
+        .bind(body.version_keep_count)
         .execute(&app.db)
         .await?;
     let old = std::mem::replace(

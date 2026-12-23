@@ -25,8 +25,7 @@ do, and records everything that happens. Files are encrypted on disk, and the se
 It runs as a single container next to PostgreSQL, works on a plain Docker host or on Unraid, and is built for
 around ten users and terabytes of data on modest hardware.
 
-> **Status: v0.5 (WebDAV).** Version history is on the
-> [roadmap](#roadmap). Sign-in is password-only, so keep Drivik on your LAN or behind a VPN, and expose only share
+> **Status: v0.6 (History).** What comes next is on the [roadmap](#roadmap). Sign-in is password-only, so keep Drivik on your LAN or behind a VPN, and expose only share
 > links to the internet if you need them. See [Security](#security).
 
 ---
@@ -42,6 +41,7 @@ around ten users and terabytes of data on modest hardware.
 - [First start](#first-start)
 - [Managing users](#managing-users)
 - [Shrinking](#shrinking)
+- [Earlier versions](#earlier-versions)
 - [Network drive (WebDAV)](#network-drive-webdav)
 - [Configuration](#configuration)
 - [HTTPS and certificates](#https-and-certificates)
@@ -71,6 +71,8 @@ around ten users and terabytes of data on modest hardware.
 - **Recent** (files you opened, downloaded or uploaded) and **Starred**, including files shared with you.
 - Rename, move, filename search, and a details panel with the file's activity: who opened, changed or shared it.
 - Keyboard shortcuts. Press `?` to see them.
+- Earlier versions: when a file is replaced, on the web or over the network drive, its old content is kept for 30 days.
+  Download or restore it from the details panel.
 - Trash with restore. Restoring a folder brings back everything inside it. Trash empties itself after a set number of days.
 - See and sign out your other signed-in devices. Change your own password.
 
@@ -151,7 +153,7 @@ around ten users and terabytes of data on modest hardware.
                      │  ├─ WebDAV    /dav (app passwords)
                      │  ├─ thumbnails and previews (libvips, Ghostscript, FFmpeg)
                      │  ├─ shrink worker (Minifold engines; FFmpeg, libvips, qpdf, Ghostscript, pngquant, gifsicle)
-                     │  └─ background jobs: trash, stale uploads, sessions, audit retention, kept originals, orphan sweep
+                     │  └─ background jobs: trash, stale uploads, sessions, audit retention, old versions, orphan sweep
                      │
                      ├──▶ PostgreSQL   users, sessions, folders, file metadata, wrapped file keys, audit log
                      ├──▶ /data        encrypted file contents (blobs/aa/bb/<id>) and previews (thumbs/aa/bb/<id>)
@@ -455,9 +457,10 @@ Minifold's [level table](https://github.com/a-mayur/minifold#what-each-level-doe
 - A shrunk file cannot be shrunk again. Restore the original first.
 
 **Originals.** The admin chooses what happens to the original once the shrunk copy is ready: keep it for a number of
-days (30 by default), keep it, or delete it at once. While an original is kept, the details panel offers
-**Original** (download it) and **Restore original** (make it current again and delete the shrunk copy). Kept
-originals count toward disk use.
+days (30 by default), keep it, or delete it at once. A kept original is in the file's list of
+[versions](#earlier-versions), marked **Original**, where the owner, editors and admins can download or restore it. An
+original without a time limit follows the limits for earlier versions once its file is replaced. Kept originals count
+toward disk use.
 
 **Jobs.** **Admin → Jobs** lists files waiting, being shrunk and finished, with who asked and the sizes before and
 after. Waiting and running jobs can be cancelled, failed and cancelled ones retried. Jobs left running when Drivik
@@ -475,6 +478,24 @@ work. The default is the CPU, which makes smaller files; a GPU is much faster.
 
 If the chosen encoder is missing at the next start, the overview shows a warning and video jobs fail until another
 one is picked. Drivik never switches to the CPU on its own.
+
+## Earlier versions
+
+When a file's content is replaced, Drivik keeps the content before it. The details panel lists the versions with their
+date, size and who saved them.
+
+- **Restore** makes an earlier version current. The content it replaces joins the list, so you can go back. If shrinking
+  had changed the file's ending, for example from `.bmp` to `.png`, the file gets its old name back too.
+- The owner, editors and admins see earlier versions. Viewers and people with a share link only get the current file.
+  Someone you make an editor can also open content that you replaced before you shared the file.
+- By default a version is kept for 30 days after it was replaced, and at most 20 per file. An admin changes both under
+  **Admin → Settings**. Lower limits also apply to the versions there are. **0 days turns this off and deletes the
+  earlier versions of all files**; every save then replaces the old content for good.
+- A program that saves often fills the list quickly, and then the oldest versions go before their time is up.
+- Every version is stored whole and encrypted, so it takes as much space as the file did. The admin overview shows how
+  much that is in total.
+- Empty versions are not kept, because many programs first save an empty file and then the content.
+- Versions go to the trash with their file and come back with it.
 
 ## Network drive (WebDAV)
 
@@ -501,10 +522,8 @@ their username, with what they shared with you and the same viewer or editor rig
 shared items directly inside a person's folder, can't be renamed, moved or deleted. If one person shares two items with
 the same name, both get a short code added, such as `Photos (1a2b3c4d)`. Admins don't see other people's drives here.
 
-- Deleted files go to the trash in Drivik. Saving over a file replaces its content, as an upload on the web does. If the
-  new file is empty, the old content goes to the trash, because many programs first save an empty file and then the
-  content. To get it back, rename or delete the empty file, then restore the old one from the trash. A program that saves
-  in two steps leaves a copy in the trash on every save, which takes up space until the trash is emptied.
+- Deleted files go to the trash in Drivik. Saving over a file keeps its old content as an
+  [earlier version](#earlier-versions), as an upload on the web does.
 - Files can be copied but not moved between your files and someone else's folder.
 - Moving an item out of a shared folder removes the access that came from that folder. WebDAV can't ask first.
 - Changing your account password revokes all app passwords. So does an admin who resets your password, disables your
@@ -527,8 +546,8 @@ the same name, both get a short code added, such as `Photos (1a2b3c4d)`. Admins 
   defaults write com.apple.desktopservices DSDontWriteNetworkStores -bool true
   ```
 
-- Some programs save by deleting the old file and renaming a new one into its place. Shares, links and stars set on the
-  old file itself then stay with the copy in the trash. Share the folder instead, and it does not matter.
+- Some programs save by deleting the old file and renaming a new one into its place. Shares, links, stars and
+  earlier versions of the old file then stay with the copy in the trash. Sharing the folder instead keeps the access.
 - Files get the date they were uploaded, not the date they had on the computer.
 
 ## Configuration
@@ -549,7 +568,7 @@ Compose-only variables in `.env`:
 
 | Variable | Default | Description |
 |---|---|---|
-| `DRIVIK_VERSION` | `latest` | Image tag, for example `0.5.0`. |
+| `DRIVIK_VERSION` | `latest` | Image tag, for example `0.6.0`. |
 | `DRIVIK_PORT` | `8443` | Port on the host. |
 | `DRIVIK_UID`, `DRIVIK_GID` | `1000` | User and group Drivik runs as. They must own the files and config folders. |
 | `DRIVIK_FILES_PATH` | `./drivik-data/files` | Host folder for `/data`. |
@@ -564,6 +583,8 @@ In-app settings (**Admin**, then **Settings**):
 | Setting | Default | Range |
 |---|---|---|
 | Keep trash for | 30 days | 1 to 365 days |
+| Keep earlier versions for | 30 days | 0 to 365 days. 0 keeps none. |
+| Earlier versions per file | 20 | 1 to 100 |
 | Keep audit log for | 365 days | 30 to 3650 days |
 | Sign out after inactivity | 12 hours | 1 to 168 hours. Sessions also end after 7 days. |
 | Allow shrinking | On | |
@@ -643,7 +664,7 @@ docker compose pull && docker compose up -d
 ```
 
 On Unraid, click **Check for Updates** on the Docker tab, then **Apply Update**. Database changes run automatically on
-start. To stay on one version, set `DRIVIK_VERSION` (Compose) or the image tag (Unraid) to a release such as `0.5.0`.
+start. To stay on one version, set `DRIVIK_VERSION` (Compose) or the image tag (Unraid) to a release such as `0.6.0`.
 
 ## Security
 
@@ -736,6 +757,7 @@ src/            Rust server
   crypto.rs     master key, file keys, chunk sealing
   storage.rs    blob and upload files on disk
   jobs.rs       background cleanup
+  history.rs    earlier versions
 migrations/     PostgreSQL schema
 web/            Lit + TypeScript web app, bundled with esbuild
 unraid/         Unraid templates and icon
@@ -754,11 +776,11 @@ Releases are built only when a version tag is pushed. Nothing runs on ordinary p
 2. Tag and push:
 
    ```bash
-   git tag -a v0.5.1 -m "Drivik v0.5.1"
+   git tag -a v0.6.0 -m "Drivik v0.6.0"
    ```
 
    ```bash
-   git push origin v0.5.1
+   git push origin v0.6.0
    ```
 
 The [Release workflow](.github/workflows/release.yml) then:
@@ -807,7 +829,7 @@ cookie set by `POST /api/v1/auth/login`.
 | `GET /api/v1/items/{id}/activity` | What happened to an item (owner, editors and admins) |
 | `POST /api/v1/uploads`, `PUT /api/v1/uploads/{id}` (header `Upload-Offset`), `POST /api/v1/uploads/{id}/complete` | Resumable upload |
 | `GET /api/v1/shrink/options`, `GET` and `POST /api/v1/items/{id}/shrink` | Whether shrinking is on, a file's latest job, ask to shrink (`{"level": "medium"}`) |
-| `GET /api/v1/items/{id}/original`, `POST /api/v1/items/{id}/original/restore` | Download or restore a shrunk file's original |
+| `GET /api/v1/items/{id}/versions`, then `GET .../versions/{version}/content` and `POST .../versions/{version}/restore` | List, download and restore earlier versions (owner, editors and admins) |
 | `GET /api/v1/users/lookup?username=` | Find one active user by exact username |
 | `GET /api/v1/items/{id}/shares`, `PUT` and `DELETE /api/v1/items/{id}/shares/{user_id}` | People with access |
 | `GET /api/v1/shared`, `GET /api/v1/shared/unseen` | Shared with me, and the count of new shares |
@@ -842,9 +864,10 @@ cookie set by `POST /api/v1/auth/login`.
 | v0.2 Sharing | Share files and folders with other users (viewer or editor). Public links with expiry, password and download limits, each approved by an admin. |
 | v0.3 Shrink | Shrink photos, videos and PDFs on request, with the original kept for restore, a jobs page and GPU video encoding. |
 | v0.4 Browse | Thumbnails, previews, recent and starred files, file activity, keyboard shortcuts and view-only share links. |
-| **v0.5 WebDAV** | Open your drive as a network drive on desktop and phone, with per-device app passwords. **(this release)** |
-| v0.6 History | File versions and restore. |
-| v1.0 Hardening | Two-factor sign-in, external security review, stable API. |
+| v0.5 WebDAV | Open your drive as a network drive on desktop and phone, with per-device app passwords. |
+| **v0.6 History** | Earlier versions of every file, with restore and limits. **(this release)** |
+| v1.0 Hardening | Master key rotation, a backup command and guide, a scan that checks every stored file, a security review checklist, a load test. |
+| Later | Two-factor sign-in. |
 
 The full design is in [docs/SPEC.md](docs/SPEC.md).
 

@@ -23,6 +23,7 @@ use crate::app::AppState;
 use crate::audit::{self, Actor, Client, Outcome};
 use crate::auth::{Session, User};
 use crate::error::{AppError, AppResult};
+use crate::history::{prune, retire};
 use crate::marks::note_used;
 use crate::storage::{decrypt_range, private_file};
 
@@ -114,6 +115,16 @@ async fn item_with_role(app: &AppState, user: &User, id: Uuid, needed: Role) -> 
         return Err(AppError::forbidden());
     }
     Ok(item)
+}
+
+/// For what only the owner, editors and admins may see: a file's activity and its old versions.
+pub async fn insider_item(app: &AppState, user: &User, id: Uuid) -> AppResult<(Item, Access)> {
+    let (item, found) = readable_item(app, user, id).await?;
+    // Nobody can change a Read-only owner's files, but the owner and admins still see what happened to them.
+    if found.role < Role::Editor && item.owner_id != user.id && !user.is_admin() {
+        return Err(AppError::forbidden());
+    }
+    Ok((item, found))
 }
 
 pub async fn writable_item(app: &AppState, user: &User, id: Uuid) -> AppResult<Item> {
@@ -545,49 +556,6 @@ fn other_drive() -> AppError {
     )
 }
 
-/// Takes the content away from file `id`, which stays locked until `tx` ends, so that `new_size` bytes can
-/// take its place. Returns the versions whose blobs can go after the commit.
-///
-/// Many programs save in two steps: an empty file, then the content. If the second step never comes, the
-/// old content would be lost, so what an empty file replaces goes to the trash.
-pub async fn take_content(
-    tx: &mut sqlx::PgConnection,
-    id: Uuid,
-    new_size: i64,
-) -> AppResult<Vec<Uuid>> {
-    let size: i64 = sqlx::query_scalar(
-        "SELECT size FROM items WHERE id = $1 AND trashed_at IS NULL FOR UPDATE",
-    )
-    .bind(id)
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or_else(AppError::not_found)?;
-    if new_size > 0 || size == 0 {
-        return Ok(
-            sqlx::query_scalar("DELETE FROM versions WHERE item_id = $1 RETURNING id")
-                .bind(id)
-                .fetch_all(tx)
-                .await?,
-        );
-    }
-    let trashed = Uuid::new_v4();
-    sqlx::query(
-        "INSERT INTO items (id, owner_id, parent_id, kind, name, size, current_version_id, created_at, updated_at, \
-         trashed_at, trash_root) SELECT $2, owner_id, parent_id, kind, name, size, current_version_id, created_at, \
-         updated_at, now(), $2 FROM items WHERE id = $1",
-    )
-    .bind(id)
-    .bind(trashed)
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query("UPDATE versions SET item_id = $2 WHERE item_id = $1")
-        .bind(id)
-        .bind(trashed)
-        .execute(tx)
-        .await?;
-    Ok(Vec::new())
-}
-
 /// Makes the content of file `from` the new content of file `onto`, and removes `from`. The target keeps
 /// its shares, links and stars, which a delete and a rename would lose.
 pub async fn replace_with(
@@ -613,10 +581,14 @@ pub async fn replace_with(
     if live.len() != 2 {
         return Err(AppError::not_found());
     }
-    let old_versions = take_content(&mut tx, onto, source.size).await?;
-    sqlx::query("UPDATE versions SET item_id = $2 WHERE item_id = $1")
+    retire(&mut tx, onto).await?;
+    // Old versions of a temporary file had its name, which must not come back with them.
+    sqlx::query(
+        "UPDATE versions SET item_id = $2, name = CASE WHEN name IS NOT NULL THEN $3 END WHERE item_id = $1",
+    )
         .bind(from)
         .bind(onto)
+        .bind(&target.name)
         .execute(&mut *tx)
         .await?;
     sqlx::query(
@@ -631,6 +603,7 @@ pub async fn replace_with(
         .bind(from)
         .execute(&mut *tx)
         .await?;
+    let old_versions = prune(&mut tx, &app.settings(), Some(onto)).await?;
     tx.commit().await?;
     for old in old_versions {
         app.storage.remove_blob(old).await;

@@ -286,7 +286,9 @@ textarea.input:focus { padding: 11px 15px; }
 .star { display: inline-grid; flex: none; color: #c99700; }
 .star svg.i { width: 18px; height: 18px; }
 :root.dark .star { color: #f3c64b; }
-.activity { margin-top: 16px; }
+.activity, .versions { margin-top: 16px; }
+.ver { display: flex; align-items: center; gap: 4px; padding: 6px 4px; border-bottom: 1px solid var(--outline-variant); }
+.ver .grow { min-width: 0; overflow-wrap: anywhere; }
 .act { display: flex; justify-content: space-between; gap: 12px; padding: 6px 4px; border-bottom: 1px solid var(--outline-variant); }
 .act:last-child { border-bottom: 0; }
 .act span:first-child { min-width: 0; word-break: break-word; }

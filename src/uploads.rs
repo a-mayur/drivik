@@ -14,7 +14,8 @@ use crate::audit::{self, Actor, Client, Outcome};
 use crate::auth::{Session, User};
 use crate::crypto::{CHUNK, FileKey, SEALED_CHUNK, chunk_count, sealed_size};
 use crate::error::{AppError, AppResult};
-use crate::items::{Item, get_item, take_content, validate_name, writable_item, writable_target};
+use crate::history::{prune, retire};
+use crate::items::{Item, get_item, validate_name, writable_item, writable_target};
 use crate::links::{self, LinkCtx};
 use crate::marks::note_used;
 
@@ -589,8 +590,11 @@ async fn finish(
     replace: Option<Uuid>,
 ) -> AppResult<(Uuid, Vec<Uuid>)> {
     let mut tx = app.db.begin().await?;
-    let (item_id, old_versions) = match replace {
-        Some(item_id) => (item_id, take_content(&mut tx, item_id, row.size).await?),
+    let item_id = match replace {
+        Some(item_id) => {
+            retire(&mut tx, item_id).await?;
+            item_id
+        }
         None => {
             let item_id = Uuid::new_v4();
             sqlx::query("INSERT INTO items (id, owner_id, parent_id, kind, name) VALUES ($1, $2, $3, 'file', $4)")
@@ -600,7 +604,7 @@ async fn finish(
                 .bind(name)
                 .execute(&mut *tx)
                 .await?;
-            (item_id, Vec::new())
+            item_id
         }
     };
     sqlx::query("INSERT INTO versions (id, item_id, size, dek_wrapped, nonce_prefix, created_by) VALUES ($1, $2, $3, $4, $5, $6)")
@@ -624,6 +628,7 @@ async fn finish(
         .bind(row.id)
         .execute(&mut *tx)
         .await?;
+    let old_versions = prune(&mut tx, &app.settings(), Some(item_id)).await?;
     tx.commit().await?;
     Ok((item_id, old_versions))
 }

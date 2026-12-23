@@ -7,11 +7,10 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::access::Role;
 use crate::app::AppState;
 use crate::auth::Session;
-use crate::error::{AppError, AppResult};
-use crate::items::readable_item;
+use crate::error::AppResult;
+use crate::items::insider_item;
 
 #[derive(Serialize, sqlx::FromRow)]
 pub struct Entry {
@@ -31,11 +30,7 @@ pub async fn list(
     Extension(s): Extension<Session>,
     Path(id): Path<Uuid>,
 ) -> AppResult<Json<Vec<Entry>>> {
-    let (item, found) = readable_item(&app, &s.user, id).await?;
-    // Nobody can change a Read-only owner's files, but the owner and admins still see what happened to them.
-    if found.role < Role::Editor && item.owner_id != s.user.id && !s.user.is_admin() {
-        return Err(AppError::forbidden());
-    }
+    insider_item(&app, &s.user, id).await?;
     let mut ids: Vec<String> = sqlx::query_scalar("SELECT id::text FROM links WHERE item_id = $1")
         .bind(id)
         .fetch_all(&app.db)

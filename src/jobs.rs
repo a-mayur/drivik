@@ -6,6 +6,7 @@ use uuid::Uuid;
 
 use crate::app::AppState;
 use crate::audit::{self, Actor, Client, Outcome};
+use crate::history::prune;
 use crate::items::delete_tree;
 use crate::storage::Known;
 
@@ -62,18 +63,23 @@ async fn cleanup(app: &AppState) -> Result<(), String> {
     .fetch_all(&app.db)
     .await
     .map_err(|e| e.to_string())?;
-    for id in &originals {
+    let mut db = app.db.acquire().await.map_err(|e| e.to_string())?;
+    let versions = prune(&mut db, &settings, None)
+        .await
+        .map_err(|e| e.to_string())?;
+    drop(db);
+    for id in originals.iter().chain(&versions) {
         app.storage.remove_blob(*id).await;
     }
-    if !originals.is_empty() {
+    if originals.len() + versions.len() > 0 {
         audit::record(
             &app.db,
             Actor::System,
             &Client::default(),
-            "original.purge",
+            "version.purge",
             "",
             Outcome::Ok,
-            json!({"versions": originals.len()}),
+            json!({"originals": originals.len(), "versions": versions.len()}),
         )
         .await;
     }

@@ -10,6 +10,7 @@ mod crypto;
 mod dav;
 mod db;
 mod error;
+mod history;
 mod items;
 mod jobs;
 mod links;
@@ -214,10 +215,14 @@ fn router(app: AppState) -> Router {
             "/items/{id}/shrink",
             get(shrink::state).post(shrink::request),
         )
-        .route("/items/{id}/original", get(shrink::download_original))
+        .route("/items/{id}/versions", get(history::list))
         .route(
-            "/items/{id}/original/restore",
-            post(shrink::restore_original),
+            "/items/{id}/versions/{version}/content",
+            get(history::download),
+        )
+        .route(
+            "/items/{id}/versions/{version}/restore",
+            post(history::restore),
         )
         .route("/shrink/options", get(shrink::options))
         .route("/items/{id}/rename", post(items::rename))

@@ -193,6 +193,7 @@ interface Overview {
   links_active: number;
   jobs_queued: number;
   jobs_running: number;
+  old_version_bytes: number;
   hw_missing: string | null;
   tls_self_signed: boolean;
   version: string;
@@ -213,6 +214,8 @@ interface Settings {
   shrink_workers: number;
   hw_accel: string;
   webdav_enabled: boolean;
+  version_keep_days: number;
+  version_keep_count: number;
   /** Hardware encoders found when the server started. */
   hw_detected?: string[];
 }
@@ -253,6 +256,19 @@ interface ShrinkState {
     original_kept: boolean;
     keep_until: string | null;
   } | null;
+}
+
+interface FileVersion {
+  id: string;
+  /** The file's name while this version was current. */
+  name: string;
+  size: number;
+  created_at: string;
+  by_id: string | null;
+  by_name: string | null;
+  current: boolean;
+  kind: 'original' | 'shrunk' | null;
+  keep_until: string | null;
 }
 
 interface AuditRow {
@@ -445,6 +461,7 @@ const ACTIVITY: Record<string, (what: string, e: ActivityEntry) => string> = {
   'file.preview': (w) => `opened ${w}`,
   'file.download': (w) => `downloaded ${w}`,
   'file.shrink': (w) => `asked to shrink ${w}`,
+  'file.restore_version': (w) => `restored an earlier version of ${w}`,
   'file.restore_original': (w) => `restored the original of ${w}`,
   'shrink.done': (w) => `shrank ${w}`,
   'shrink.kept': (w) => `kept ${w} at its size`,
@@ -643,6 +660,8 @@ class DrivikApp extends LitElement {
 
   private shrinkOptions: ShrinkOptions | null = null;
   private uploadShrink = (localStorage.getItem('drivik.shrink') ?? '') as Level | '';
+  /** Old versions of the selected file. A new `updated_at` loads them again. */
+  private versions: { id: string; at: string; list: FileVersion[] | null; error: string } | null = null;
   private shrinkInfo: { id: string; state: ShrinkState } | null = null;
   private shrinkFetching = '';
   private shrinkTimer = 0;
@@ -1422,6 +1441,7 @@ class DrivikApp extends LitElement {
                   <button class="btn tonal" @click=${() => this.download(item)}>${ic('download')} Download</button></div>`
               : nothing}
             ${this.renderShrink(item)}
+            ${this.renderVersions(item)}
             ${this.renderActivity(item)}
             <div class="notice mt">${ic('lock')}
               <div class="small">Encrypted at rest on this server. Only people with access to this drive can open it.</div></div>`
@@ -2073,7 +2093,7 @@ class DrivikApp extends LitElement {
   private shrinkDialog(item: Item) {
     let level: Level = this.shrinkOptions?.default_level ?? 'low';
     this.openDialog(() => html`<h2>Shrink “${item.name}”</h2>
-      <p class="muted small">Drivik makes a smaller copy. The original is kept for a while, so you can download or restore it from Details.</p>
+      <p class="muted small">Drivik makes a smaller copy. The original is kept for a while, so you can download or restore it from the versions in Details.</p>
       <div class="group" role="group" aria-label="Level">
         ${LEVELS.map((l) => html`<button type="button" class=${l === level ? 'on' : ''} aria-pressed=${l === level} @click=${() => {
           level = l;
@@ -2130,9 +2150,55 @@ class DrivikApp extends LitElement {
     if (this.selected?.id === id) this.selected = this.shown().find((i) => i.id === id) ?? this.selected;
   }
 
+  /** Activity and old versions are for the owner, editors and admins. */
+  private insider(item: Item) {
+    return this.canWrite(item) || item.owner_id === this.me!.id || this.me!.role === 'admin';
+  }
+
+  private renderVersions(item: Item) {
+    if (item.kind !== 'file' || item.trashed_at || !this.insider(item)) return nothing;
+    if (this.versions?.id !== item.id || this.versions.at !== item.updated_at) {
+      const now = { id: item.id, at: item.updated_at, list: null as FileVersion[] | null, error: '' };
+      this.versions = now;
+      api<FileVersion[]>('GET', `/items/${item.id}/versions`)
+        .then((list) => (now.list = list))
+        .catch((e) => (now.error = this.message(e)))
+        .finally(() => this.r());
+    }
+    const { list, error } = this.versions;
+    if (error) return html`<p class="small error-text">${error}</p>`;
+    if (!list || list.length < 2) return nothing;
+    const restore = (v: FileVersion) => this.confirm(`Restore the version from ${dateTime(v.created_at)}?`,
+      'The current content joins the earlier versions, so you can go back. If an admin turned earlier versions off, it is deleted.', 'Restore', async () => {
+        await api('POST', `/items/${item.id}/versions/${v.id}/restore`);
+        this.toast('The earlier version is back.');
+        this.shrinkInfo = null;
+        await this.refreshSelected(item.id);
+      });
+    return html`<div class="versions">
+      <h3 class="section-label">${ic('history')} Versions</h3>
+      ${list.map((v) => html`<div class="ver">
+        <div class="grow">
+          <div>${v.current ? 'Now' : dateTime(v.created_at)}
+            ${v.kind ? html`<span class="tag">${v.kind === 'original' ? 'Original' : 'Shrunk'}</span>` : nothing}</div>
+          <div class="small muted flush">${bytes(v.size)}, ${v.by_id === this.me!.id ? 'you' : v.by_name ?? 'a link visitor'}</div>
+          ${v.current || v.name === item.name ? nothing : html`<div class="small muted flush">${v.name}</div>`}
+          ${v.keep_until ? html`<div class="small muted flush">Kept until ${date(v.keep_until)}</div>` : nothing}
+        </div>
+        ${v.current
+          ? nothing
+          : html`<a class="icon-btn" href="/api/v1/items/${item.id}/versions/${v.id}/content" download title="Download"
+                aria-label=${`Download the version from ${dateTime(v.created_at)}`}>${ic('download')}</a>
+              ${this.canWrite(item)
+                ? html`<button class="icon-btn" title="Restore" aria-label=${`Restore the version from ${dateTime(v.created_at)}`}
+                    @click=${() => restore(v)}>${ic('restore')}</button>`
+                : nothing}`}
+      </div>`)}
+    </div>`;
+  }
+
   private renderActivity(item: Item) {
-    // Viewers get no activity.
-    if (!this.canWrite(item) && item.owner_id !== this.me!.id && this.me!.role !== 'admin') return nothing;
+    if (!this.insider(item)) return nothing;
     if (this.activity?.id !== item.id) {
       const now = { id: item.id, entries: null as ActivityEntry[] | null, error: '' };
       this.activity = now;
@@ -2334,12 +2400,6 @@ class DrivikApp extends LitElement {
       : job.status === 'failed' ? `Shrinking failed: ${job.note ?? ''}`
       : job.status === 'no_gain' ? `Kept as it was: ${job.note ?? ''}`
       : job.status === 'cancelled' ? 'Shrinking was cancelled.' : '';
-    const restore = () => this.confirm(`Restore the original of “${item.name}”?`, 'The shrunk copy is deleted.', 'Restore', async () => {
-      await api('POST', `/items/${item.id}/original/restore`);
-      this.toast('The original is back.');
-      this.shrinkInfo = null;
-      await this.refreshSelected(item.id);
-    });
     return html`<div class="shrink-box">
       <h3 class="section-label">${ic('compress')} Shrinking</h3>
       ${jobText ? html`<p class="small ${job?.status === 'failed' ? 'error-text' : 'muted'}">${jobText}</p>` : nothing}
@@ -2351,11 +2411,7 @@ class DrivikApp extends LitElement {
           </dl>
           ${shrunk.note ? html`<p class="small muted">${shrunk.note}</p>` : nothing}
           ${shrunk.original_kept
-            ? html`<p class="small muted">${shrunk.keep_until ? `The original is kept until ${date(shrunk.keep_until)}.` : 'The original is kept.'}</p>
-              <div class="row wrap">
-                <a class="btn tonal" href="/api/v1/items/${item.id}/original" download>${ic('download')} Original</a>
-                ${writable ? html`<button class="btn text" @click=${restore}>${ic('restore')} Restore original</button>` : nothing}
-              </div>`
+            ? html`<p class="small muted">${shrunk.keep_until ? `The original is kept until ${date(shrunk.keep_until)}.` : 'The original is kept.'}</p>`
             : html`<p class="small muted">The original was deleted.</p>`}`
         : writable && !active && this.shrinkOptions?.enabled
           ? html`<button class="btn text" @click=${() => this.shrinkDialog(item)}>${ic('compress')} Shrink…</button>`
@@ -2671,7 +2727,7 @@ class DrivikApp extends LitElement {
           <div class="bar"><i ${place({ width: `${pct.toFixed(1)}%` })}></i></div>
         </div>
         <div class="stat"><div class="row muted">${ic('folder')}<b>Drivik files</b></div>
-          <div class="v">${bytes(o.used_bytes)}</div><div class="muted small">${o.files} files in ${o.folders} folders</div></div>
+          <div class="v">${bytes(o.used_bytes)}</div><div class="muted small">${o.files} files in ${o.folders} folders${o.old_version_bytes ? `, plus ${bytes(o.old_version_bytes)} in earlier versions` : ''}</div></div>
         <div class="stat ter"><div class="row">${ic('people')}<b>Users</b></div>
           <div class="v">${o.users_active}</div><div class="small">active · ${o.users_disabled} disabled</div></div>
         <div class="stat"><div class="row muted">${ic('upload')}<b>Uploads</b></div>
@@ -3036,7 +3092,7 @@ class DrivikApp extends LitElement {
             ${[
               ['', 'All actions'], ['sign_', 'Sign-in and sign-out'], ['account.', 'Lockouts'], ['session.', 'Sessions'], ['app_password.', 'App passwords'],
               ['password.', 'Password changes'], ['user.', 'User management'], ['admin.access', 'Admin access'],
-              ['file.', 'Files'], ['folder.', 'Folders'], ['item.', 'Items'], ['trash.', 'Trash'],
+              ['file.', 'Files'], ['folder.', 'Folders'], ['item.', 'Items'], ['trash.', 'Trash'], ['version.', 'Earlier versions'],
               ['share.', 'Sharing'], ['link.', 'Share links'], ['shrink.', 'Shrinking'], ['job.', 'Shrink jobs'],
               ['settings.', 'Settings'], ['audit.', 'Audit exports'], ['setup', 'Setup'],
             ].map(
@@ -3110,14 +3166,21 @@ class DrivikApp extends LitElement {
         shrink_workers: Number(f.shrink_workers),
         hw_accel: f.hw_accel,
         webdav_enabled: f.webdav_enabled === 'on',
+        version_keep_days: Number(f.version_keep_days),
+        version_keep_count: Number(f.version_keep_count),
       };
-      this.act(async () => {
+      const put = async () => {
         this.settings = await api<Settings>('PUT', '/admin/settings', next);
         this.shrinkOptions = { enabled: next.shrink_enabled, default_level: next.shrink_default_level };
         this.toast('Settings saved.');
-      });
+      };
+      if (next.version_keep_days < s.version_keep_days || next.version_keep_count < s.version_keep_count) {
+        this.confirm('Lower the limit for earlier versions?', next.version_keep_days
+          ? 'Earlier versions of all files that are past the new limits are deleted within minutes. This cannot be undone.'
+          : 'The earlier versions of all files are deleted within minutes, and no new ones are kept. This cannot be undone.', 'Lower the limit', put);
+      } else this.act(put);
     };
-    const row = (name: 'trash_days' | 'audit_days' | 'session_idle_hours' | 'link_max_days' | 'original_keep_days' | 'shrink_workers', title: string, help: string, min: number, max: number, unit: string) =>
+    const row = (name: 'trash_days' | 'audit_days' | 'session_idle_hours' | 'link_max_days' | 'original_keep_days' | 'shrink_workers' | 'version_keep_days' | 'version_keep_count', title: string, help: string, min: number, max: number, unit: string) =>
       html`<div class="setting"><div class="txt"><b>${title}</b><span class="muted small">${help}</span></div>
         <input class="input sm" type="number" name=${name} min=${min} max=${max} required .value=${String(s[name])} aria-label=${title} />
         <span class="muted">${unit}</span></div>`;
@@ -3125,6 +3188,8 @@ class DrivikApp extends LitElement {
       <div class="card-block">
         <h3>${ic('trash')} Retention</h3>
         ${row('trash_days', 'Keep trash for', 'Items in trash are deleted forever after this many days. 1 to 365.', 1, 365, 'days')}
+        ${row('version_keep_days', 'Keep earlier versions for', 'When a file is replaced, its earlier content is kept this long. 0 turns this off and deletes the earlier versions there are. 0 to 365.', 0, 365, 'days')}
+        ${row('version_keep_count', 'Earlier versions per file', 'When a file has more, the oldest are deleted. 1 to 100.', 1, 100, 'versions')}
         ${row('audit_days', 'Keep audit log for', 'Older audit events are removed. 30 to 3650.', 30, 3650, 'days')}
       </div>
       <div class="card-block">

@@ -1,6 +1,6 @@
 # Drivik — self-hosted private drive (design spec)
 
-Status: v0.1 (Core), v0.2 (Sharing), v0.3 (Shrink), v0.4 (Browse) and v0.5 (WebDAV) are implemented. Later sections describe the planned versions in [section 13](#13-versions).
+Status: v0.1 (Core), v0.2 (Sharing), v0.3 (Shrink), v0.4 (Browse), v0.5 (WebDAV) and v0.6 (History) are implemented. Later sections describe the planned versions in [section 13](#13-versions).
 
 Decisions made while building v0.2:
 
@@ -26,8 +26,8 @@ Decisions made while building v0.3:
 - A job runs only if its file is not in the trash, still has the version it was queued for, and its owner is not
   Read-only. Otherwise it fails with a note and nothing changes. Free space is checked against this job and the
   others running.
-- Owners and editors can download and restore a kept original. Restoring deletes the shrunk copy. If the original's
-  name is taken by then, it gets a numbered name.
+- Owners and editors can download and restore a kept original. If the original's name is taken by then, it gets a
+  numbered name. Since v0.6 this is part of the version list.
 - Kept originals are purged by the cleanup job once `keep_until` passes. `versions.shrunk_from` is set to NULL when the
   original goes.
 - Job statuses are `queued`, `running`, `done`, `no_gain`, `failed` and `cancelled`. Jobs left `running` at shutdown
@@ -59,9 +59,6 @@ Decisions made while building v0.5:
 - The drive has two fixed folders, **My files** and **Shared with me**. **Shared with me** has one folder per person,
   named after their username, so a path can't start to lead to another person's file when a share ends. Items that one
   person shared under the same name get a part of their id added. Admins do not see other drives over WebDAV.
-- When an empty file replaces one with content, on the web or over WebDAV, the old content goes to the trash. Many
-  programs save an empty file first and then the content, and a connection lost in between would destroy the file. This
-  covers the gap until v0.6 keeps old versions.
 - Names are stored in Unicode form NFC, and paths and searches are converted to it, because macOS can send an accented
   letter as two characters. The update converts existing names; one that is then taken gets a number.
 - Files that a device only reads are audited but not added to **Recent**, which a backup would fill.
@@ -81,6 +78,25 @@ Decisions made while building v0.5:
 - Helper files that macOS and Windows write are stored like any other file.
 - Files opened from `/dav` get a `sandbox` Content Security Policy, so a shared HTML file can't run scripts.
 - HTTP/2 receive windows are 4 MiB instead of 1 MiB. Uploads from browsers and WebDAV programs were held back by them.
+
+Decisions made while building v0.6:
+
+- Every replacement keeps the old content as a version: web uploads, WebDAV saves, and a file moved over another. Each
+  version is stored whole. Differences would save little on compressed files, and one damaged piece could break several
+  versions.
+- `version_keep_days` (0 to 365, default 30) counts from the moment a version was replaced, and `version_keep_count` (1
+  to 100, default 20) limits the versions per file, because a program that saves often would otherwise fill the disk.
+  Both apply at every save and in the cleanup job. 0 days turns history off and deletes the old versions.
+- Empty versions are not kept, since many programs save an empty file first. This replaces the trash copy from v0.5.
+- Restoring makes the old version current and turns the current one into an old version. The version being restored is
+  made current before the limits apply, so a full list can't delete it.
+- `versions.name` holds the name a file had. A restore uses it only when the file's ending differs, which happens after a
+  shrink.
+- An original keeps its own time limit (`keep_until`). One without a limit becomes an ordinary old version when its file
+  is replaced. When its shrunk copy is restored, `original_policy` applies to it again.
+- Only owners, editors and admins see, download and restore versions. Until v0.5, viewers could also download a shrunk
+  file's original.
+- Not included: comparing versions, naming them, or deleting a single one.
 
 ---
 
@@ -400,7 +416,7 @@ There is no sidecar container: that would mean a second Unraid template and plai
 | Link approvals | Pending queue (approve / reject with a reason), active links, history |
 | Audit log | Filterable table, CSV export |
 | Jobs | Shrink queue, retry or cancel |
-| Settings | Shrinking (section 8), sharing (max expiry, password required, link page branding off/on), security (session timeouts, WebDAV on/off), trash retention (default 30 d), audit retention, TLS (cert info, regenerate self-signed) |
+| Settings | Shrinking (section 8), sharing (max expiry, password required, link page branding off/on), security (session timeouts, WebDAV on/off), trash retention (default 30 d), version limits (30 d, 20 per file), audit retention, TLS (cert info, regenerate self-signed) |
 | Privacy | Read-only status: "No outbound connections made by this app", egress self-test result, active public links count |
 
 ## 12. API outline (`/api/v1`, JSON)
@@ -426,7 +442,7 @@ POST   /items/{id}/links      request link (settings + reason)
 GET    /links · PATCH /links/{id} · DELETE /links/{id}
 POST   /items/{id}/shrink     {level}
 GET    /items/{id}/shrink              latest job and shrunk-version details
-GET    /items/{id}/original · POST /items/{id}/original/restore
+GET    /items/{id}/versions · GET …/versions/{version}/content · POST …/versions/{version}/restore
 GET    /shrink/options
 /admin/users · /admin/access · /admin/links (approve/reject) · /admin/audit
 /admin/jobs · /admin/settings · /admin/overview
